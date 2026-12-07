@@ -6,6 +6,8 @@
   llm-secret-guard scan FILE...                          scan files locally (prints class and line, never values)
   llm-secret-guard allow FINGERPRINT [NOTE]              stop flagging one value (salted fingerprint from a block message)
   llm-secret-guard log [-n 20]                           show recent decisions (the log never holds values)
+  llm-secret-guard setup [--dry-run] [--undo]            point installed coding agents at the guard (backup + undo)
+  llm-secret-guard status [--all]                        which agents are guarded, not guarded, cannot be guarded
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import sys
 from collections import deque
 
 from . import proxy, scan
+from . import setup as agent_setup
 from .model import FetchError, Scorer, fetch_model, load_manifest
 
 
@@ -26,7 +29,7 @@ def default_model():
 
 def cmd_env(a):
     p = a.port
-    print(f"""# Tested: Claude Code and OpenCode. Everything else below is documented by the client but untested here.
+    print(f"""# `secret-guard setup` writes these settings for you (with backups; --undo restores). By hand:
 # Claude Code (API key or Claude subscription login):
 export ANTHROPIC_BASE_URL=http://127.0.0.1:{p}/anthropic
 # Codex CLI (~/.codex/config.toml; documented to keep the ChatGPT login working, untested here;
@@ -124,13 +127,14 @@ def main():
     fm.add_argument("--manifest", help="use this manifest file instead of the one shipped in the package")
     lg = sub.add_parser("log")
     lg.add_argument("-n", type=int, default=20)
+    extra_cmds = agent_setup.add_parsers(sub)
     if len(sys.argv) > 1 and sys.argv[1] == "run":
-        argv = sys.argv[2:]
+        argv = agent_setup.core.run_args_from_config(sys.argv[2:])
         if not any(x == "--model" or x.startswith("--model=") for x in argv) and os.path.exists(os.path.join(default_model(), "model.onnx")):
             argv += ["--model", default_model()]
         return proxy.main(argv)
     a = ap.parse_args()
-    {"env": cmd_env, "scan": cmd_scan, "allow": cmd_allow, "log": cmd_log, "fetch-model": cmd_fetch_model}[a.cmd](a)
+    {"env": cmd_env, "scan": cmd_scan, "allow": cmd_allow, "log": cmd_log, "fetch-model": cmd_fetch_model, **extra_cmds}[a.cmd](a)
 
 
 if __name__ == "__main__":

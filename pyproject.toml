@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-secret-guard"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local proxy that stops API keys, passwords and other secrets from leaving your machine in coding-agent LLM requests"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.15"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Decision Models", email = "info@decisionmodels.io" }]
@@ -43,9 +43,10 @@ Model = "https://huggingface.co/decisionmodels/llm-secret-guard"
 
 [project.scripts]
 llm-secret-guard = "llm_secret_guard.cli:main"
+secret-guard = "llm_secret_guard.cli:main"
 
 [tool.setuptools]
-packages = ["llm_secret_guard"]
+packages = ["llm_secret_guard", "llm_secret_guard.setup", "llm_secret_guard.setup.agents"]
 
 [tool.setuptools.package-data]
 llm_secret_guard = ["bip39_english.txt", "model_manifest.json"]

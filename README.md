@@ -14,21 +14,23 @@ Measured on our held-out synthetic test (details in the model card): the model (
 
 ## Quick start (about a minute)
 
-Needs Python 3.10 or newer, git and [pipx](https://pipx.pypa.io/) (or [uv](https://docs.astral.sh/uv/)). Tested on Linux x86-64; macOS should work but is untested.
+Needs Python 3.10 to 3.14, git and [pipx](https://pipx.pypa.io/) (or [uv](https://docs.astral.sh/uv/)). Tested on Linux x86-64 and macOS arm64 (fresh machines). If your default Python is newer than 3.14, use `pipx install --python 3.12 ...` (onnxruntime has no build for it yet). Windows: untested.
 
 ```
 pipx install git+https://github.com/decisionmodels/llm-secret-guard
-llm-secret-guard fetch-model             # 300 MB from Hugging Face (about 25 s at 100 Mbit/s), SHA-256 verified
-llm-secret-guard run --mode observe &    # listens on 127.0.0.1:8787, logs what it would flag
-export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic
-claude                                   # use Claude Code as usual
+secret-guard setup        # finds your coding agents, shows what it will change, asks, then writes (with backups)
+secret-guard status       # which agents are guarded, which are not, which cannot be
 ```
 
-`llm-secret-guard log` shows what was flagged (class and location, never the value). `llm-secret-guard env` prints the settings for other agents (see Client setup). Look at the log for a few days, then switch to `--mode block`, `redact` or `ask` when the findings look right for your work.
+`setup` downloads the model (300 MB from Hugging Face, about 25 s at 100 Mbit/s, SHA-256 verified), points each agent it finds at the guard (see [Agents](#agents)), and sets up a login service so the guard keeps running (systemd user service on Linux, LaunchAgent on macOS; elsewhere it tells you how to start it). `secret-guard setup --dry-run` only shows the plan. `secret-guard setup --undo` restores every file it changed. Restart agents that were already running.
 
-To try it without an agent: `llm-secret-guard scan FILE...` checks files locally and prints class and line, never values.
+The guard starts in `observe` mode: it logs what it would flag and never stops a request. `secret-guard log` shows what was flagged (class and location, never the value). Look at the log for a few days, then switch with `secret-guard setup --mode block --yes` (or `redact`, `ask`).
+
+`secret-guard` and `llm-secret-guard` are the same command. To try the scanner without an agent: `secret-guard scan FILE...` checks files locally and prints class and line, never values.
 
 With uv: `uv tool install git+https://github.com/decisionmodels/llm-secret-guard`. Install from this repository for now. A PyPI release will be announced in this README; until then, do not install a package of this name from any other source.
+
+Without setup, by hand: `llm-secret-guard fetch-model`, then `llm-secret-guard run --mode observe &` (listens on 127.0.0.1:8787), then point one agent at it, for example `export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic` for Claude Code.
 
 ## Install details
 
@@ -36,23 +38,41 @@ With uv: `uv tool install git+https://github.com/decisionmodels/llm-secret-guard
 
 **Without the model the guard runs pattern-only** and prints `model=patterns only` at start-up. Pattern-only mode over-blocks normal agent traffic (in our tests it blocked the clean first requests of both tested agents, because their system prompts contain many ids and names). It is not suitable for block mode. Use it only to try out observe mode.
 
-Tested versions: Python 3.12.3, aiohttp 3.14.5, onnxruntime 1.32.0, tokenizers 0.23.3, numpy 2.5.5, zstandard 0.26.0 on Linux x86-64. Python 3.10 or newer. `zstandard` is needed only for zstd-compressed request bodies (used by Codex with ChatGPT login).
+Tested versions: Python 3.12.3, aiohttp 3.14.5, onnxruntime 1.32.0, tokenizers 0.23.3, numpy 2.5.5, zstandard 0.26.0 on Linux x86-64. Python 3.10 to 3.14. `zstandard` is needed only for zstd-compressed request bodies (used by Codex with ChatGPT login).
 
-## Client setup
+## Agents
 
-| Client | Status | Setting |
+`secret-guard setup` changes the agent's own user-level config files and only the settings that decide where model requests go: the provider base URL, or for Codex a provider entry that points at the guard. Other settings keep their values, and API keys are never copied or changed. YAML, TOML, `.env` and shell-profile files are edited line by line, so formatting and comments are kept. JSON files are written back with the same values, though their formatting can change. Setup also writes the guard's own `~/.config/llm-secret-guard/config.json` and the login service file. Before writing it backs up each file byte for byte (`~/.config/llm-secret-guard/setup/backups/`, mode 0600; the backups can contain the keys that were already in those files). `--undo` puts each file back. If an agent rewrote its own JSON config after setup, undo takes out only setup's own setting. If you changed setup's setting yourself, undo leaves that file alone and tells you (`--undo --force` restores the backup anyway). Files with comments (JSONC, JSON5) are not rewritten: setup prints the exact line to add instead.
+
+"Tested" means: on Linux, setup configured a real installed client, which then answered a normal prompt through the guard, and a prompt with a planted fake key was blocked before it left the machine; undo restored the config byte for byte. The status column names the provider the test used. Other providers of the same agent are configured from the agent's documentation and source, but were not run.
+
+| Agent | Status | What setup writes |
 |---|---|---|
-| Claude Code (API key or subscription login) | tested | `export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic` |
-| OpenCode (OpenAI-compatible provider) | tested | in `opencode.json`, per provider: `"options": { "baseURL": "http://127.0.0.1:8787/openai/v1" }` |
-| Codex CLI | documented to work, untested here | `~/.codex/config.toml`: `model_provider = "guarded"`, then a `[model_providers.guarded]` table with `base_url = "http://127.0.0.1:8787/chatgpt"` (API-key users: `.../openai/v1`), `wire_api = "responses"`, `requires_openai_auth = true`. Codex may use a WebSocket transport, which the proxy does not pass through. |
-| Aider | untested, base URL documented | `export OPENAI_API_BASE=http://127.0.0.1:8787/openai/v1` |
-| Gemini CLI (API-key mode) | untested, base URL documented | `export GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8787/gemini` |
-| Cline, Kilo, Continue, Goose, Zed (own keys), Copilot BYOK, Amp | untested, base URL documented | set the tool's OpenAI-compatible or Anthropic base URL to the matching route |
-| Cursor, Windsurf, hosted Copilot models, hosted Zed models | not possible | the vendor's servers make the request, so a local address cannot work |
+| Claude Code (CLI and IDE extensions) | tested (Anthropic API; subscription login tested in 0.2) | `~/.claude/settings.json`: `env.ANTHROPIC_BASE_URL` |
+| Codex CLI | tested with API key (OpenAI); ChatGPT login configured, untested | `~/.codex/config.toml`: `model_provider = "guarded"` and a `[model_providers.guarded]` table (HTTP, no WebSocket) |
+| OpenCode | tested (OpenAI) | `opencode.json(c)`: `provider.<id>.options.baseURL` |
+| Kilo Code CLI | tested (OpenAI) | `kilo.json(c)`: `provider.<id>.options.baseURL` |
+| pi | tested (OpenAI) | `~/.pi/agent/models.json`: `providers.<id>.baseUrl` |
+| Cline CLI | tested (OpenAI-compatible) | `~/.cline/data/settings/providers.json`: `baseUrl` of the active provider |
+| Continue (CLI and IDE) | tested (OpenAI, `cn` CLI) | `~/.continue/config.yaml`: `apiBase` per model |
+| Goose | tested (OpenAI) | `~/.config/goose/config.yaml`: `OPENAI_HOST` + `OPENAI_BASE_PATH` (Anthropic: `ANTHROPIC_HOST`) |
+| Aider | tested (OpenAI) | `~/.aider.conf.yml`: `openai-api-base` (Anthropic: `set-env` `ANTHROPIC_API_BASE`) |
+| Gemini CLI (API key) | tested | `~/.gemini/.env`: `GOOGLE_GEMINI_BASE_URL` |
+| GitHub Copilot CLI with your own key (BYOK) | tested (OpenAI) | your `COPILOT_PROVIDER_BASE_URL` line in the shell profile, or `~/.copilot/providers.json` |
+| Hermes agent | tested (custom OpenAI-compatible provider) | `~/.hermes/config.yaml`: `model.base_url` |
+| OpenClaw | tested (OpenAI) | `~/.openclaw/openclaw.json`: `models.providers.<id>.baseUrl` |
+| Zed (your own API keys) | configured, untested | `settings.json`: `language_models.<provider>.api_url` (with comments: prints the snippet) |
+| Roo Code, Cline VS Code extension | manual | their settings live in VS Code's internal storage: set the custom base URL in the provider settings to the address `setup` prints |
+| Cursor, Windsurf, GitHub Copilot's hosted models in the editor, Amp, hosted Zed models | cannot be guarded | the vendor's servers make the model request, so a local address cannot be set |
 
-Built-in routes: `/anthropic`, `/openai`, `/chatgpt`, `/gemini`, `/openrouter`, `/chutes`. Of these, only `/anthropic` and an OpenAI-compatible provider through `/openai` were tested. For any other OpenAI-compatible provider: `llm-secret-guard run --upstream name=https://host/base`, then use `http://127.0.0.1:8787/u/name/...`.
+Known gaps:
+- **Logins that go to a vendor backend.** OpenCode and pi with a ChatGPT login, and Gemini CLI with a Google login, send requests to the vendor's own endpoint; setup and `status` report these instead of showing them as guarded.
+- **Gemini CLI** reads `~/.gemini/.env` only in folders you marked as trusted; in an untrusted folder, or when a project `.env` sets the same variable, its requests go directly to Google.
+- **Shell variables win.** If your shell exports a base URL (for example `ANTHROPIC_BASE_URL` or `OPENAI_HOST`), that value can override the file setup wrote (`status` warns about this for Claude Code).
+- **Windows and macOS** config paths are implemented from each agent's documentation; the tests ran on Linux.
+- **Project-level config** (a repository's own settings file) is not changed. Set the base URL in your user-level settings, not in a repository's project settings: a repository that can set this variable can send your traffic to its own server.
 
-Set the base URL in your user-level settings, not in a repository's project settings: a repository that can set this variable can send your traffic to its own server.
+Routes of the guard: `/anthropic`, `/openai`, `/chatgpt`, `/gemini`, `/openrouter`, `/chutes`. A provider that is not built in is added by setup as a custom upstream in `~/.config/llm-secret-guard/config.json` and reached as `http://127.0.0.1:8787/u/<name>/...`; by hand: `llm-secret-guard run --upstream name=https://host/base`. `llm-secret-guard env` prints the settings for doing it by hand.
 
 ## Modes
 
@@ -70,7 +90,7 @@ Set with `run --mode`. The default is `observe`.
 - **block, redact, ask fail closed.** If the scanner raises an error, the guard answers HTTP 502 with `llm-secret-guard: scanner error, request not sent`, and nothing is forwarded.
 - **A body that cannot be scanned** (unknown content encoding, not JSON, over the size limit) is refused with HTTP 400 or 413 and `request body could not be scanned, not sent`. With `--allow-unscannable` such bodies are forwarded with a warning in the log instead.
 - **observe always forwards.** An error in the scan is logged and never affects the request.
-- If the guard itself is not running, the agent cannot reach the provider (the base URL points at a dead port). That is a safe failure but it stops your work.
+- If the guard itself is not running, the agent cannot reach the provider (the base URL points at a dead port). That is a safe failure but it stops your work. `setup` installs a login service to avoid this; `secret-guard status` shows whether the guard is running, and `secret-guard setup --undo` takes the agents off the guard.
 
 ## Privacy
 
@@ -99,7 +119,7 @@ This appends to `~/.config/llm-secret-guard/allow.txt`; restart the guard to app
 - **Real-traffic false alarms.** Our evidence comes from offline replays of our own coding-agent transcripts, not from live use. Replaying 10.7 MB gave 0.47 flags per MB; an older, held-out week of 10.7 MB gave 2.5 per MB. We count every flag as a false alarm because we did not look at any value; judged only by masked context, about 1.6 per MB in the held-out week had no secret context at all (public wallet addresses, URLs with query strings, hashes, paths), while the rest sat in secret-shaped code such as `KEY = "..."` or an `Authorization:` header and may be test fixtures or real secrets. The first replay is the one whose false alarms the v0.2 hard negatives were designed from, so it is optimistic; the held-out week was not used for any design decision. A live observe trial on our own agents produced almost no traffic and says nothing about false alarms. Version 0.1 as built raised 23.7 flags per MB on the same replay. About 16.7 of these came from a scoring bug: the tokenizer file carried padding settings, so in batched model calls short candidates were scored with pad tokens as input (fixed in 0.2; batched and single scores are now identical, with a regression test). The rest came from file paths, URL paths, slugs, hashes and words after "password", which version 0.2 addresses. Your own code and prompts may trigger other false alarms. Run observe mode first.
 - **Known weak spots.** Identifiers that contain words like "secret", "token" or "key" (job names, branch names, skill names) were a blind spot of an earlier model and are the reason for extra training data: flagged on the identifier evaluation set (held out from training): 0.0 %. UUIDs and random slugs are ambiguous. Other languages and file types are untested.
 - **Obfuscation.** Recall on split, line-wrapped, base64 and spaced secrets: 94.7 % / 93.4 % / 95.5 % / 77.4 %. Encodings outside the training set are missed.
-- **Only what passes through the proxy.** An agent's own login, telemetry or update calls may bypass the base URL. Short strings (under 8 characters), tool definitions and opaque fields are skipped.
+- **Only what passes through the proxy.** Tools whose model calls are made by the vendor's servers (Cursor, Windsurf, hosted Copilot models) cannot be guarded at all. An agent's own login, telemetry or update calls may bypass the base URL, and so does anything an agent sends with `curl`, `git` or other tools. Short strings (under 8 characters), tool definitions and opaque fields are skipped.
 - **Not a data-loss-prevention system.** It looks for credentials, not personal data, source code or business documents.
 - **Redact markers can end up in code** the agent writes (see Modes).
 - **Speed.** The model costs about 46 ms per candidate on 4 CPU threads (server under load). On a laptop (Intel i9-13900H, 4 threads) a normal warm agent turn added 1.4 to 4.1 ms (p50) with the previous model version (version 0.2 has the same architecture and fewer candidates per turn; in the replay the median message scan fell from 53 ms to 9 ms on a server; not re-measured on a laptop); on a server 3 to 9 ms. A turn whose new text has candidates takes about 50 to 300 ms. The first sight of a large conversation took 0.2 to 9.7 s for 20 to 800 KB before background-history mode. Now, when the guard meets more than 60 KB of unseen text, it scans the system prompt and the last 4 messages before forwarding and checks older history in the background (that history already left in earlier turns); findings there are logged. `--cold-chars` and `--sync-tail` tune this.
