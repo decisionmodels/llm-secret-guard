@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-secret-guard"
+version = "0.2.0"
+description = "Local proxy that stops API keys, passwords and other secrets from leaving your machine in coding-agent LLM requests"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Decision Models", email = "info@decisionmodels.io" }]
+keywords = ["secrets", "llm", "proxy", "security", "coding-agents", "secret-scanning"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development",
+]
+dependencies = [
+    "aiohttp>=3.9,<4",
+    "numpy>=1.24,<3",
+    "onnxruntime>=1.17,<2",
+    "tokenizers>=0.15,<1",
+    "zstandard>=0.22,<1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://decisionmodels.io/secret-guard"
+Source = "https://github.com/decisionmodels/llm-secret-guard"
+Issues = "https://github.com/decisionmodels/llm-secret-guard/issues"
+Model = "https://huggingface.co/decisionmodels/llm-secret-guard"
+
+[project.scripts]
+llm-secret-guard = "llm_secret_guard.cli:main"
+
+[tool.setuptools]
+packages = ["llm_secret_guard"]
+
+[tool.setuptools.package-data]
+llm_secret_guard = ["bip39_english.txt", "model_manifest.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

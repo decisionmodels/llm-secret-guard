@@ -1,0 +1,9 @@
+include LICENSE NOTICE README.md SECURITY.md
+include llm_secret_guard/model_manifest.json
+include llm_secret_guard/bip39_english.txt
+prune build
+prune dist
+prune tests
+prune tools
+prune llm_secret_guard.egg-info
+global-exclude __pycache__ *.py[cod] *.so .DS_Store

@@ -1,0 +1,26 @@
+{
+  "version": "0.2.0",
+  "base_url": "https://huggingface.co/decisionmodels/llm-secret-guard/resolve/6ddf84369f0cbef3e244e0b37c5e9667d9cd476c",
+  "files": {
+    "model.onnx": {
+      "sha256": "261b43c7b2c32095f96e36721f1c4c952d60c69c112fb4210421a1b47f13faa2",
+      "bytes": 268379939
+    },
+    "tokenizer.json": {
+      "sha256": "22fd4a60565f25fee8ebd2866aab07456dd46cbbeb45eaf506529ed8451ee58f",
+      "bytes": 34363343
+    },
+    "prefilter.npz": {
+      "sha256": "d54d2d3f72fbc48dfcdc9fe7bc99aeb3bbb72103f8b83c3c65f459c1d99bd257",
+      "bytes": 1049310
+    },
+    "guard.json": {
+      "sha256": "36aa458d3cf6b2cc2b23fbd61d8d19c7bc3e404b89f7073b3c93c02ef3dc3e77",
+      "bytes": 96
+    },
+    "NOTICE.txt": {
+      "sha256": "cb173b8910fd9d139d923208959caa0c1b08846f037cf01aa011d63c877fcf56",
+      "bytes": 1768
+    }
+  }
+}

@@ -1,0 +1,25 @@
+llm-secret-guard
+Copyright (c) 2026 productivity-boost.com Betriebs UG (haftungsbeschränkt) & Co. KG (Decision Models). Licensed under the MIT License (see LICENSE).
+
+Third-party material
+--------------------
+
+1. BIP-39 English word list (llm_secret_guard/bip39_english.txt)
+   The 2048-word English list from BIP-0039 (Mnemonic code for generating deterministic keys),
+   bitcoin/bips repository, https://github.com/bitcoin/bips/blob/master/bip-0039/english.txt.
+   The BIP-0039 header lists the licence as MIT (checked 2026-12-05 against
+   https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki). Authors named there:
+   Marek Palatinus, Pavol Rusnak, Aaron Voisine, Sean Bowe. The list is used only to recognise
+   mnemonic-style secrets.
+
+2. Model files (not part of this package, downloaded separately with `llm-secret-guard fetch-model`)
+   The decision model is a fine-tune of jhu-clsp/mmBERT-small (MIT licence), including its
+   tokenizer. It was trained on synthetic data plus public code. The weights are exported to ONNX.
+
+3. Pattern list
+   The token-format patterns in detect.py are written from public descriptions of token formats
+   (provider documentation and the formats themselves). They are not copied from the rule files of
+   gitleaks, detect-secrets or trufflehog.
+
+Runtime dependencies (installed by pip, not bundled): aiohttp, numpy, onnxruntime, tokenizers,
+zstandard. Each keeps its own licence.
