@@ -14,10 +14,10 @@ Measured on our held-out synthetic test (details in the model card): the model (
 
 ## Quick start (about a minute)
 
-Needs Python 3.10 to 3.14, git and [pipx](https://pipx.pypa.io/) (or [uv](https://docs.astral.sh/uv/)). Tested on Linux x86-64 and macOS arm64 (fresh machines). If your default Python is newer than 3.14, use `pipx install --python 3.12 ...` (onnxruntime has no build for it yet). Windows: untested.
+Needs Python 3.10 to 3.14 and [pipx](https://pipx.pypa.io/) (or [uv](https://docs.astral.sh/uv/)). Tested on Linux x86-64 and macOS arm64 (fresh machines). If your default Python is newer than 3.14, use `pipx install --python 3.12 ...` (onnxruntime has no build for it yet). Windows: untested.
 
 ```
-pipx install git+https://github.com/decisionmodels/llm-secret-guard
+pipx install llm-secret-guard
 secret-guard setup        # finds your coding agents, shows what it will change, asks, then writes (with backups)
 secret-guard status       # which agents are guarded, which are not, which cannot be
 ```
@@ -28,7 +28,7 @@ The guard starts in `observe` mode: it logs what it would flag and never stops a
 
 `secret-guard` and `llm-secret-guard` are the same command. To try the scanner without an agent: `secret-guard scan FILE...` checks files locally and prints class and line, never values.
 
-With uv: `uv tool install git+https://github.com/decisionmodels/llm-secret-guard`. Install from this repository for now. A PyPI release will be announced in this README; until then, do not install a package of this name from any other source.
+The package is on PyPI as [llm-secret-guard](https://pypi.org/project/llm-secret-guard/) (published by the `decisionmodels` account). With uv: `uv tool install llm-secret-guard`. With pip, inside a virtual environment: `pip install llm-secret-guard`. From source (needs git): `pipx install git+https://github.com/decisionmodels/llm-secret-guard`. Other package names that look similar are not ours.
 
 Without setup, by hand: `llm-secret-guard fetch-model`, then `llm-secret-guard run --mode observe &` (listens on 127.0.0.1:8787), then point one agent at it, for example `export ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic` for Claude Code.
 
