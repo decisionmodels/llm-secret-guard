@@ -18,7 +18,7 @@ import re
 import sys
 from collections import deque
 
-from . import proxy, scan
+from . import detect, proxy, scan
 from . import setup as agent_setup
 from .model import FetchError, Scorer, fetch_model, load_manifest
 
@@ -51,20 +51,28 @@ def cmd_scan(a):
     model = a.model or (dm if os.path.exists(os.path.join(dm, "model.onnx")) else None)
     sc = scan.Scanner(Scorer(model) if model else None, threshold=a.threshold, salt=proxy.load_salt(), allow_fps=proxy.load_allow())
     n = 0
+    err = False
     for path in a.files:
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
         except OSError as e:
             print(f"{path}: {e}", file=sys.stderr)
+            err = True
             continue
-        for (s, e, cls, p, rules, fp, meta) in sc._scan_text(text):
+        try:
+            hits = sc._scan_text(text)
+        except detect.TooManyCandidatesError as e:
+            print(f"{path}: scanner error: {e}", file=sys.stderr)
+            err = True
+            continue
+        for (s, e, cls, p, rules, fp, meta) in hits:
             if fp in sc.allow:
                 continue
             line = text.count("\n", 0, s) + 1
             print(f"{path}:{line}: {cls} {('key ' + meta[0] + ' ') if meta[0] else ''}(score {p:.2f}, {meta[1]}, fp {fp})")
             n += 1
-    sys.exit(1 if n else 0)
+    sys.exit(2 if err else (1 if n else 0))
 
 
 def cmd_fetch_model(a):

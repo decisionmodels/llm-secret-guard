@@ -53,12 +53,25 @@ def cold_chars_warning(mode: str, cold_chars: int, sync_tail: int) -> str:
         f"llm-secret-guard: WARNING --cold-chars={cold_chars} is enabled in {mode} mode. When a request carries more than\n"
         f"{cold_chars} unseen characters, messages older than the last --sync-tail ({sync_tail}) are deferred to background\n"
         f"scanning and forwarded BEFORE scanning (a turn that adds more than {sync_tail} new messages, such as parallel tool\n"
-        f"results, can bypass {mode} mode). Leave --cold-chars at 0 (the default) to scan all unseen text before forwarding."
+        f"results, can bypass {mode} mode). Leave --cold-chars at 0 (the default) to scan all scannable unseen text before forwarding."
     )
 
 
 class TooLarge(Exception):
     """A request body expanded beyond the decompression cap."""
+
+
+class DuplicateJSONKeyError(ValueError):
+    """A JSON object contained the same key more than once."""
+
+
+def _no_duplicate_keys(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise DuplicateJSONKeyError("duplicate JSON object key")
+        out[k] = v
+    return out
 
 
 def private_conf_dir():
@@ -112,14 +125,17 @@ def decompress(raw: bytes, enc: str, cap: int) -> bytes:
 
 
 def parse_json_body(data: bytes):
-    """JSON object/array from request bytes (tolerates a UTF-8 BOM and leading whitespace), else None."""
+    """JSON object/array from request bytes (tolerates a UTF-8 BOM and leading whitespace), else None.
+    Raises DuplicateJSONKeyError if any JSON object repeats a key."""
     if data[:3] == b"\xef\xbb\xbf":
         data = data[3:]
     data = data.lstrip()
     if data[:1] not in (b"{", b"["):
         return None
     try:
-        return json.loads(data)
+        return json.loads(data, object_pairs_hook=_no_duplicate_keys)
+    except DuplicateJSONKeyError:
+        raise
     except (ValueError, RecursionError):
         return None
 
@@ -235,7 +251,7 @@ class Guard:
 
             def done():
                 self.obs_pending -= 1
-                self.log(level="warn", msg="observe scan error", req_id=rid, upstream=name, error=err)
+                self.log(level="warn", msg="observe scan error", req_id=rid, upstream=name, path="/" + rest, error=err)
         loop.call_soon_threadsafe(done)
 
     def console_line(self, action, ms, findings, stats, upstream):
@@ -309,15 +325,19 @@ class Guard:
             data, reason = None, f"unsupported content-encoding {enc[:20]}"
         findings, stats, action = [], {}, "forward"
         if data is not None:
-            body_obj = parse_json_body(data)
-            if body_obj is None and raw:
-                reason = "body is not a JSON object or array"
+            try:
+                body_obj = parse_json_body(data)
+            except DuplicateJSONKeyError:
+                body_obj = None
+                reason = "duplicate JSON object key"
+            else:
+                if body_obj is None and raw:
+                    reason = "body is not a JSON object or array"
         if body_obj is None and raw:
             stats = {"unparsed": True, "bytes": len(raw)}
-            if req.method not in ("GET", "HEAD", "OPTIONS", "DELETE"):
-                blocked = self.unscannable(rid, name, rest, reason or "unknown", 413 if too_large else 400)
-                if blocked is not None:
-                    return blocked
+            blocked = self.unscannable(rid, name, rest, reason or "unknown", 413 if too_large else 400)
+            if blocked is not None:
+                return blocked
         if body_obj is not None and self.obs_pool is not None:
             if self.obs_pending < self.obs_max:
                 self.obs_pending += 1
@@ -352,9 +372,12 @@ class Guard:
             if self.mode == "block":
                 action = "blocked"
             elif self.mode == "redact":
-                body_obj = scan.redact(body_obj, findings)
-                send = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode()
-                action = "redacted"
+                if any(f.in_key for f in findings):
+                    action = "blocked"
+                else:
+                    body_obj = scan.redact(body_obj, findings)
+                    send = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode()
+                    action = "redacted"
             elif self.mode == "ask":
                 pid = rid
                 ev = asyncio.Event()
@@ -458,9 +481,9 @@ def build(argv=None):
     ap.add_argument("--no-prefilter", action="store_true", help="send every candidate to the model")
     ap.add_argument("--quiet", action="store_true", help="no per-request console line")
     ap.add_argument("--cold-chars", type=int, default=0,
-                    help="opt-in background history deferral threshold in chars (default 0: always scan all unseen text "
-                         "before forwarding; values > 0 defer messages older than --sync-tail when unseen text exceeds "
-                         "this limit and weaken block/redact/ask)")
+                    help="opt-in background history deferral threshold in chars (default 0: scan all scannable unseen "
+                         "text synchronously before forwarding; values > 0 defer messages older than --sync-tail when "
+                         "unseen text exceeds this limit and weaken block/redact/ask)")
     ap.add_argument("--sync-tail", type=int, default=4,
                     help="number of trailing messages kept synchronous when --cold-chars > 0 (default %(default)s)")
     ap.add_argument("--allow-unscannable", action="store_true",

@@ -14,7 +14,12 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RULES_VERSION = "2026-12-05.2"  # bump on any rule change: scan caches are keyed by it
+RULES_VERSION = "2026-12-24.1"  # bump on any rule change: scan caches are keyed by it
+DEFAULT_MAX_CANDIDATES = 5000
+
+
+class TooManyCandidatesError(ValueError):
+    """Raised when a single string produces more candidates than max_candidates."""
 
 
 def shannon(s: str) -> float:
@@ -218,7 +223,7 @@ def wordy_token(v: str) -> bool:
     return rand == 0 or words > rand
 
 
-def extract(text: str, max_candidates: int = 5000) -> list[Cand]:
+def extract(text: str, max_candidates: int | None = DEFAULT_MAX_CANDIDATES) -> list[Cand]:
     cands: list[Cand] = []
 
     def add(s, e, rule, cls, secret, strength):
@@ -344,7 +349,9 @@ def extract(text: str, max_candidates: int = 5000) -> list[Cand]:
             merged[-1].merge(c)
         else:
             merged.append(c)
-    return merged[:max_candidates]
+    if max_candidates is not None and len(merged) > max_candidates:
+        raise TooManyCandidatesError(f"segment produced {len(merged)} candidates (cap {max_candidates})")
+    return merged
 
 
 WIN = [160, 80, 96]  # left chars, right chars, max span chars; a model's guard.json can override it

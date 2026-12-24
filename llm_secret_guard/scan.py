@@ -67,6 +67,7 @@ class Finding:
     key: str = ""      # the variable / field name in front of the value (never the value)
     shape: str = ""    # length, character classes and entropy of the value (never the value)
     ctx: str = ""      # --explain only: masked text before the value; never shown in block messages or the console
+    in_key: bool = False  # True when the match came from a JSON object key name (cannot be redacted in place)
 
     def public(self):
         d = {"location": f"{self.path}@{self.start}", "class": self.cls, "score": round(self.score, 3),
@@ -80,27 +81,95 @@ class Finding:
         return d
 
 
-def iter_strings(obj, path=""):
-    """Yield (path, string) for every string value in the JSON body (keys are not scanned)."""
+B64_OPAQUE_RE = re.compile(r"[A-Za-z0-9+/_\-\r\n]+={0,2}")
+
+
+def _looks_base64(v: str) -> bool:
+    return bool(B64_OPAQUE_RE.fullmatch(v.rstrip()))
+
+
+def _looks_opaque_blob(v: str) -> bool:
+    return " " not in v and "\t" not in v
+
+
+def _is_opaque_field(obj: dict, k: str, v, parent_key: str) -> bool:
+    """True only for known opaque/binary/encrypted API fields (images, PDFs, audio, thinking/reasoning blobs)."""
+    if not isinstance(v, str) or len(v) <= 200:
+        return False
+    otype = obj.get("type")
+    if k == "data":
+        # Anthropic image/document base64 source: {"source": {"type": "base64", "media_type": ..., "data": "..."}}
+        if parent_key == "source" and otype == "base64":
+            return _looks_base64(v)
+        # Gemini inlineData / inline_data: {"inlineData": {"mimeType": "image/png", "data": "..."}}
+        if parent_key in ("inlineData", "inline_data"):
+            mime = obj.get("mimeType") if "mimeType" in obj else obj.get("mime_type")
+            if isinstance(mime, str) and mime and not mime.lower().startswith("text/"):
+                return _looks_base64(v)
+        # OpenAI input_audio: {"input_audio": {"data": "...", "format": "wav"}}
+        if parent_key == "input_audio" and isinstance(obj.get("format"), str):
+            return _looks_base64(v)
+        # Anthropic redacted_thinking / OpenRouter reasoning.encrypted
+        if otype in ("redacted_thinking", "reasoning.encrypted"):
+            return _looks_opaque_blob(v)
+        return False
+    if k == "signature":
+        if otype == "thinking" or (isinstance(otype, str) and (otype == "reasoning" or otype.startswith("reasoning."))):
+            return _looks_opaque_blob(v)
+        return False
+    if k == "encrypted_content":
+        if isinstance(otype, str) and (otype == "reasoning" or otype.startswith("reasoning.")):
+            return _looks_opaque_blob(v)
+        return False
+    if k in ("thoughtSignature", "thought_signature"):
+        if "text" in obj or "thought" in obj or "functionCall" in obj or "function_call" in obj:
+            return _looks_opaque_blob(v)
+        return False
+    if k == "url" and parent_key == "image_url" and v.startswith("data:image/") and ";base64," in v[:80]:
+        return _looks_base64(v.split(";base64,", 1)[1])
+    if k == "image_url" and otype == "input_image" and v.startswith("data:image/") and ";base64," in v[:80]:
+        return _looks_base64(v.split(";base64,", 1)[1])
+    return False
+
+
+def _iter_items(obj, path="", parent_key="", include_keys=False):
+    """Yield (path, string, is_key, raw_key_path) for string values (and optionally JSON object keys)."""
     if isinstance(obj, str):
-        yield path, obj
+        yield path, obj, False, ""
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            if k in ("signature", "encrypted_content", "data") and isinstance(v, str) and len(v) > 200:
-                continue  # opaque thinking signatures / encrypted reasoning / image bytes
-            yield from iter_strings(v, f"{path}.{k}" if path else k)
+            child = f"{path}.{k}" if path else k
+            if include_keys and isinstance(k, str):
+                kpath = f"{path}.<key>" if path else "<key>"
+                yield kpath, k, True, child
+            if _is_opaque_field(obj, k, v, parent_key):
+                continue
+            yield from _iter_items(v, child, k, include_keys=include_keys)
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
-            yield from iter_strings(v, f"{path}[{i}]")
+            yield from _iter_items(v, f"{path}[{i}]", "", include_keys=include_keys)
 
 
-SKIP_PATH_PARTS = (".tools[", "tools[", ".input_schema", ".parameters.", "model", "metadata.user_id")
+def iter_strings(obj, path=""):
+    """Yield (path, string) for every non-opaque string value in the JSON body."""
+    for p, s, _, _ in _iter_items(obj, path=path, include_keys=False):
+        yield p, s
+
+
+def _is_skipped_path(p: str) -> bool:
+    """Skip only top-level tool definitions (`tools`), `model`, and `metadata.user_id`."""
+    return p in ("model", "metadata.user_id", "tools") or p.startswith(("tools[", "tools."))
+
+
+def _iter_segments(body):
+    for p, s, is_key, raw_prefix in _iter_items(body, include_keys=True):
+        if len(s) < 8 or _is_skipped_path(p):
+            continue
+        yield p, s, is_key, raw_prefix
 
 
 def segments(body: dict):
-    for p, s in iter_strings(body):
-        if len(s) < 8 or p.startswith(SKIP_PATH_PARTS) or "input_schema" in p or p.startswith("tools"):
-            continue
+    for p, s, _, _ in _iter_segments(body):
         yield p, s
 
 
@@ -226,17 +295,18 @@ class Scanner:
     def scan(self, body: dict, cold_chars: int = 0, tail: int = 4):
         """cold_chars > 0: opt-in deferral when unseen text exceeds the limit; only the system prompt and the last
         `tail` messages are scanned synchronously, while older items are returned in stats["deferred"] for a
-        background scan. Default is 0 (always scan all unseen text synchronously before forwarding)."""
+        background scan. Default is 0 (scan all scannable unseen text synchronously before forwarding)."""
         t = time.perf_counter()
         findings, n_seg, n_new, chars_new = [], 0, 0, 0
         deferred = []
         hist = set()
-        segs = [(p, s, self.seg_key(s)) for p, s in segments(body)]
+        masked_prefixes: list[tuple[str, str]] = []
+        segs = [(p, s, is_key, raw_prefix, self.seg_key(s)) for p, s, is_key, raw_prefix in _iter_segments(body)]
         if cold_chars > 0:
-            unseen = sum(len(s) for _, s, k in segs if k not in self.cache)
+            unseen = sum(len(s) for _, s, _, _, k in segs if k not in self.cache)
             if unseen > cold_chars:
                 hist = self.history_paths(body, tail)
-        for path, s, key in segs:
+        for path, s, is_key, raw_prefix, key in segs:
             n_seg += 1
             hits = self.cache.get(key)
             if hits is None and hist and path.split(".")[0] in hist:
@@ -249,11 +319,25 @@ class Scanner:
                 self.put(key, hits)
             else:
                 self.cache.move_to_end(key)
+            kept = []
             for (a, b, cls, p, rules, fp, meta) in hits:
                 rules, meta = list(rules), tuple(meta)
                 if fp in self.allow:
                     continue
-                f = Finding(path, a, b, cls, p, rules, fp, meta[0], meta[1])
+                kept.append((a, b, cls, p, rules, fp, meta))
+            out_path = path
+            if masked_prefixes:
+                for raw_p, mask_p in reversed(masked_prefixes):
+                    if out_path == raw_p:
+                        out_path = mask_p
+                        break
+                    if out_path.startswith(raw_p + ".") or out_path.startswith(raw_p + "["):
+                        out_path = mask_p + out_path[len(raw_p):]
+                        break
+            if is_key and kept and raw_prefix:
+                masked_prefixes.append((raw_prefix, out_path))
+            for (a, b, cls, p, rules, fp, meta) in kept:
+                f = Finding(out_path, a, b, cls, p, rules, fp, meta[0], meta[1], in_key=is_key)
                 if len(meta) > 2:
                     f.ctx = meta[2]
                 findings.append(f)
