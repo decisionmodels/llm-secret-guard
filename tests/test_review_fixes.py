@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import random
 import time
 
 import pytest
@@ -24,7 +25,7 @@ def run(coro):
 def _pad(tag: str, n: int = 350) -> str:
     """Clean, low-entropy filler text (>200 chars) with no secret candidates."""
     line = f"status line for {tag}: check completed without warnings.\n"
-    return (line * ((n // len(line)) + 2))[:n]
+    return line * ((n // len(line)) + 1)
 
 
 def _sha256_lines(n: int) -> str:
@@ -610,4 +611,271 @@ def test_review_fixes_end_to_end_with_real_model(conf):
             r_f2 = await h.post(_f2_anthropic_text_doc(k2))
             assert r_f2.status == 200 and len(h.received) == 1
             assert "[REDACTED:" in h.received[0].decode() and k2 not in h.received[0].decode()
+    run(go())
+
+
+# ---------------------------------------------------------------------------
+# Round 2: extended opaque API shapes + strict base64/encrypted alphabet checks
+# ---------------------------------------------------------------------------
+
+def _rand_blobs(seed: int = 42, sizes=(400, 3000)):
+    rnd = random.Random(seed)
+    out = []
+    for n in sizes:
+        for i in range(4):
+            raw = rnd.randbytes(n)
+            b = (base64.urlsafe_b64encode if i % 2 else base64.b64encode)(raw).decode("ascii")
+            out.append(("gAAAAAB" if i % 2 else "") + b)
+    return out
+
+
+ROUND2_OPAQUE_SHAPES = [
+    ("responses_compaction", lambda v: {
+        "input": [{"type": "compaction", "id": "cmp_1", "encrypted_content": v}],
+    }),
+    ("compaction_summary", lambda v: {
+        "input": [{"type": "compaction_summary", "encrypted_content": v}],
+    }),
+    ("anthropic_web_search", lambda v: {
+        "messages": [{"role": "assistant", "content": [
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+                {"type": "web_search_result", "title": "Docs", "url": "https://example.com", "encrypted_content": v},
+            ]},
+        ]}],
+    }),
+    ("anthropic_web_search_index", lambda v: {
+        "messages": [{"role": "assistant", "content": [
+            {"type": "text", "text": "See the docs.", "citations": [
+                {"type": "web_search_result_location", "url": "https://example.com", "title": "Docs",
+                 "encrypted_index": v, "cited_text": "Documentation excerpt."},
+            ]},
+        ]}],
+    }),
+    ("anthropic_encrypted_code_exec", lambda v: {
+        "messages": [{"role": "assistant", "content": [
+            {"type": "encrypted_code_execution_result", "encrypted_stdout": v, "return_code": 0, "stderr": ""},
+        ]}],
+    }),
+    ("anthropic_advisor_redacted", lambda v: {
+        "messages": [{"role": "assistant", "content": [
+            {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2",
+             "content": {"type": "advisor_redacted_result", "encrypted_content": v}},
+        ]}],
+    }),
+    ("mcp_image", lambda v: {
+        "messages": [{"role": "tool", "content": [{"type": "image", "mimeType": "image/png", "data": v}]}],
+    }),
+    ("mcp_audio", lambda v: {
+        "messages": [{"role": "tool", "content": [{"type": "audio", "mimeType": "audio/wav", "data": v}]}],
+    }),
+    ("mcp_blob_resource", lambda v: {
+        "messages": [{"role": "tool", "content": [
+            {"type": "resource", "resource": {"uri": "file:///shot.png", "mimeType": "image/png", "blob": v}},
+        ]}],
+    }),
+    ("gemini_compat_signature", lambda v: {
+        "messages": [{"role": "assistant", "tool_calls": [
+            {"id": "c1", "type": "function", "extra_content": {"google": {"thought_signature": v}},
+             "function": {"name": "f", "arguments": "{}"}},
+        ]}],
+    }),
+    ("openai_file_pdf", lambda v: {
+        "messages": [{"role": "user", "content": [
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": f"data:application/pdf;base64,{v}"}},
+        ]}],
+    }),
+    ("responses_input_file_pdf", lambda v: {
+        "input": [{"role": "user", "content": [
+            {"type": "input_file", "filename": "a.pdf", "file_data": f"data:application/pdf;base64,{v}"},
+        ]}],
+    }),
+    ("image_generation_result", lambda v: {
+        "input": [{"type": "image_generation_call", "id": "ig_1", "result": v}],
+    }),
+    ("computer_screenshot", lambda v: {
+        "input": [{"type": "computer_call_output", "call_id": "c1",
+                   "output": {"type": "computer_screenshot", "image_url": f"data:image/png;base64,{v}"}}],
+    }),
+    ("responses_input_audio_url", lambda v: {
+        "input": [{"role": "user", "content": [
+            {"type": "input_audio", "audio_url": f"data:audio/mp3;base64,{v}"},
+        ]}],
+    }),
+    ("openrouter_video_url", lambda v: {
+        "messages": [{"role": "user", "content": [
+            {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{v}"}},
+        ]}],
+    }),
+]
+
+
+@pytest.mark.parametrize("name,builder", ROUND2_OPAQUE_SHAPES, ids=[x[0] for x in ROUND2_OPAQUE_SHAPES])
+def test_round2_opaque_shapes_pass_with_random_blobs(conf, name, builder):
+    blobs = _rand_blobs(seed=101, sizes=(400, 3000))
+
+    async def go():
+        async with Harness("block") as h:
+            for b in blobs:
+                r = await h.post(builder(b))
+                assert r.status == 200, f"{name} falsely blocked: {r.text}"
+            assert len(h.received) == len(blobs)
+    run(go())
+
+
+@pytest.mark.parametrize("name,builder", ROUND2_OPAQUE_SHAPES, ids=[x[0] for x in ROUND2_OPAQUE_SHAPES])
+def test_round2_readable_secret_in_new_shapes_caught_in_all_modes(conf, name, builder):
+    def payload(k: str):
+        return builder(_pad(name) + f"AWS_ACCESS_KEY_ID={k}\n")
+
+    async def go():
+        # block
+        k = fakekeys.aws_key()
+        async with Harness("block") as h:
+            r = await h.post(payload(k))
+            assert r.status == 400, f"{name} block: {r.status}"
+            assert h.received == [] and k not in r.text and k not in conf_text(conf)
+        # redact
+        k = fakekeys.aws_key()
+        async with Harness("redact") as h:
+            r = await h.post(payload(k))
+            assert r.status == 200, f"{name} redact: {r.status}"
+            sent = h.received[0].decode()
+            assert "[REDACTED:aws_access_key_id:" in sent and k not in sent
+            assert k not in conf_text(conf)
+        # ask (timeout -> block)
+        k = fakekeys.aws_key()
+        async with Harness("ask", "--ask-timeout", "0.3") as h:
+            r = await h.post(payload(k))
+            assert r.status == 400, f"{name} ask: {r.status}"
+            assert h.received == [] and k not in conf_text(conf)
+        # observe
+        k = fakekeys.aws_key()
+        raw = json.dumps(payload(k)).encode()
+        async with Harness("observe") as h:
+            r = await h.post(data=raw, headers={"Content-Type": "application/json"})
+            assert r.status == 200 and h.received == [raw]
+            lines = await h.wait_log(lambda d: d.get("action") == "observed")
+            assert lines[0]["findings"][0]["class"] == "aws_access_key_id"
+            assert k not in conf_text(conf)
+    run(go())
+
+
+def test_round2_compact_name_eq_value_without_spaces_always_scanned(conf):
+    """Encrypted-blob fields must use a strict alphabet check (base64/base64url + '.' + '=' padding only),
+    so NAME=value without any spaces or tabs is always scanned and refused."""
+    def compact(k: str) -> str:
+        return ("a" * 200) + f"__AWS_ACCESS_KEY_ID={k}"
+
+    builders = [
+        lambda s: {"input": [{"type": "reasoning", "encrypted_content": s}]},
+        lambda s: {"input": [{"type": "compaction", "id": "cmp_1", "encrypted_content": s}]},
+        lambda s: {"input": [{"type": "compaction_summary", "encrypted_content": s}]},
+        lambda s: {"messages": [{"role": "assistant", "content": [{"type": "thinking", "thinking": "ok", "signature": s}]}]},
+        lambda s: {"messages": [{"role": "assistant", "content": [{"type": "redacted_thinking", "data": s}]}]},
+        lambda s: {"messages": [{"role": "assistant", "content": [{"type": "web_search_result", "encrypted_content": s}]}]},
+        lambda s: {"messages": [{"role": "assistant", "content": [{"type": "web_search_result_location", "encrypted_index": s}]}]},
+        lambda s: {"messages": [{"role": "assistant", "content": [{"type": "encrypted_code_execution_result", "encrypted_stdout": s}]}]},
+        lambda s: {"messages": [{"role": "assistant", "content": [{"type": "advisor_redacted_result", "encrypted_content": s}]}]},
+        lambda s: {"messages": [{"role": "assistant", "tool_calls": [
+            {"id": "c1", "type": "function", "extra_content": {"google": {"thought_signature": s}},
+             "function": {"name": "f", "arguments": "{}"}}
+        ]}]},
+        lambda s: {"contents": [{"role": "model", "parts": [{"functionCall": {"name": "f", "args": {}}, "thoughtSignature": s}]}]},
+    ]
+
+    async def go():
+        for mode in ("block", "redact", "ask"):
+            async with Harness(mode, "--ask-timeout", "0.3") as h:
+                for i, b in enumerate(builders):
+                    k = fakekeys.aws_key()
+                    r = await h.post(b(compact(k)))
+                    if mode in ("block", "ask"):
+                        assert r.status == 400, f"builder {i} in {mode}: expected 400, got {r.status}"
+                        assert h.received == []
+                    else:
+                        assert r.status == 200, f"builder {i} in redact: expected 200, got {r.status}"
+                        assert "[REDACTED:aws_access_key_id:" in h.received[-1].decode() and k not in h.received[-1].decode()
+    run(go())
+
+
+def test_round2_text_mimes_and_bare_field_names_never_skipped(conf):
+    blob = _fake_b64(400)
+    # 1. Text MIME types (data:text/..., text/*, application/json, image/svg+xml) are NEVER skipped
+    text_mime_bodies = [
+        {"messages": [{"role": "user", "content": [
+            {"type": "file", "file": {"filename": "a.txt", "file_data": f"data:text/plain;base64,{blob}"}},
+        ]}]},
+        {"input": [{"role": "user", "content": [
+            {"type": "input_file", "filename": "a.csv", "file_data": f"data:text/csv;base64,{blob}"},
+        ]}]},
+        {"messages": [{"role": "user", "content": [
+            {"type": "file", "file": {"filename": "a.json", "file_data": f"data:application/json;base64,{blob}"}},
+        ]}]},
+        {"messages": [{"role": "user", "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": blob}},
+        ]}]},
+        {"contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "text/plain", "data": blob}},
+        ]}]},
+        {"messages": [{"role": "tool", "content": [
+            {"type": "image", "mimeType": "image/svg+xml", "data": blob},
+        ]}]},
+        {"messages": [{"role": "tool", "content": [
+            {"type": "resource", "resource": {"uri": "file:///a.txt", "mimeType": "text/plain", "blob": blob}},
+        ]}]},
+    ]
+    for i, body in enumerate(text_mime_bodies):
+        segs = [s for _, s in scan.segments(body)]
+        assert any(blob in s for s in segs), f"text-mime body {i} was wrongly skipped!"
+
+    # 2. A field name alone (without the documented API shape) never skips anything
+    bare_field_bodies = [
+        {"messages": [{"role": "user", "content": {"encrypted_content": blob}}]},
+        {"messages": [{"role": "user", "content": {"encrypted_index": blob}}]},
+        {"messages": [{"role": "user", "content": {"encrypted_stdout": blob}}]},
+        {"messages": [{"role": "user", "content": {"thought_signature": blob}}]},
+        {"messages": [{"role": "user", "content": {"google": {"thought_signature": blob}}}]},
+        {"messages": [{"role": "user", "content": {"file_data": f"data:application/pdf;base64,{blob}"}}]},
+        {"messages": [{"role": "user", "content": {"result": blob}}]},
+        {"messages": [{"role": "user", "content": {"blob": blob}}]},
+        {"messages": [{"role": "user", "content": {"data": blob}}]},
+    ]
+    for i, body in enumerate(bare_field_bodies):
+        segs = [s for _, s in scan.segments(body)]
+        assert any(blob in s for s in segs), f"bare field body {i} was wrongly skipped!"
+
+    # 3. End-to-end block check: base64-encoded secret inside data:text/plain;base64,... is caught
+    k = fakekeys.aws_key()
+    b64_secret = base64.b64encode((_pad("txt_b64") + f"AWS_ACCESS_KEY_ID={k}\n").encode()).decode("ascii")
+    async def go():
+        async with Harness("block") as h:
+            r = await h.post({"messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"filename": "env.txt", "file_data": f"data:text/plain;base64,{b64_secret}"}},
+            ]}]})
+            assert r.status == 400 and h.received == []
+            assert k not in r.text and k not in conf_text(conf)
+    run(go())
+
+
+@pytest.mark.skipif(not os.environ.get("LLM_GUARD_TEST_MODEL"), reason="set LLM_GUARD_TEST_MODEL to a model directory")
+def test_round2_opaque_shapes_pass_with_real_model(conf):
+    model = os.environ["LLM_GUARD_TEST_MODEL"]
+    blobs = _rand_blobs(seed=2026, sizes=(400, 3000, 30000))
+
+    async def go():
+        async with Harness("block", "--model", model) as h:
+            assert h.guard.model_ok
+            expected = 0
+            for name, builder in ROUND2_OPAQUE_SHAPES:
+                for b in blobs:
+                    r = await h.post(builder(b))
+                    assert r.status == 200, f"real-model false alarm on {name}: {r.text}"
+                    expected += 1
+            assert len(h.received) == expected
+            # Readable fake key in every new shape is still blocked by the real model
+            for name, builder in ROUND2_OPAQUE_SHAPES:
+                k = fakekeys.aws_key()
+                r = await h.post(builder(_pad(name) + f"AWS_ACCESS_KEY_ID={k}\n"))
+                assert r.status == 400, f"real-model missed readable secret in {name}"
+            assert len(h.received) == expected
     run(go())

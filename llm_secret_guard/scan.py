@@ -81,54 +81,186 @@ class Finding:
         return d
 
 
-B64_OPAQUE_RE = re.compile(r"[A-Za-z0-9+/_\-\r\n]+={0,2}")
+B64_OPAQUE_RE = re.compile(r"[A-Za-z0-9+/_\-][A-Za-z0-9+/_\-\r\n]*={0,2}")
+_ENC_SEG_RE = re.compile(r"[A-Za-z0-9+/_\-]+={0,2}")
+_MIME_RE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,31}/[a-z0-9][a-z0-9.+-]{0,95}")
+_AUDIO_FORMAT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,15}")
+_TEXT_LIKE_MIMES = frozenset({
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/x-javascript",
+    "application/ecmascript",
+    "application/yaml",
+    "application/x-yaml",
+    "application/toml",
+    "application/x-sh",
+    "application/x-shellscript",
+    "application/sql",
+    "application/x-www-form-urlencoded",
+    "application/x-pem-file",
+    "application/csv",
+})
+_ENCRYPTED_CONTENT_TYPES = frozenset({
+    "reasoning",
+    "compaction",
+    "compaction_summary",
+    "web_search_result",
+    "advisor_redacted_result",
+})
+_GEMINI_PART_KEYS = frozenset({
+    "text", "thought",
+    "functionCall", "function_call",
+    "functionResponse", "function_response",
+    "inlineData", "inline_data",
+    "fileData", "file_data",
+    "executableCode", "executable_code",
+    "codeExecutionResult", "code_execution_result",
+})
 
 
 def _looks_base64(v: str) -> bool:
-    return bool(B64_OPAQUE_RE.fullmatch(v.rstrip()))
+    return bool(B64_OPAQUE_RE.fullmatch(v.rstrip("\r\n")))
 
 
-def _looks_opaque_blob(v: str) -> bool:
-    return " " not in v and "\t" not in v
+def _looks_encrypted_blob(v: str) -> bool:
+    """Base64/base64url alphabet with '.' as separator and '=' only as padding (never matches NAME=value)."""
+    if not v or v[0] == "." or v[-1] == ".":
+        return False
+    parts = v.split(".")
+    last = len(parts) - 1
+    for i, p in enumerate(parts):
+        if not p:
+            if i == 0 or i == last:
+                return False
+            continue
+        if not _ENC_SEG_RE.fullmatch(p):
+            return False
+        if "=" in p and i < last and (len(p) < 16 or len(p) % 4 != 0):
+            return False
+    return True
 
 
-def _is_opaque_field(obj: dict, k: str, v, parent_key: str) -> bool:
-    """True only for known opaque/binary/encrypted API fields (images, PDFs, audio, thinking/reasoning blobs)."""
+def _is_binary_mime(mime, prefixes: tuple[str, ...] | None = None) -> bool:
+    """True for non-text MIME types; text/* and text-like application/XML/JSON types are always scanned."""
+    if not isinstance(mime, str):
+        return False
+    m = mime.strip()
+    if m != "audio/L16" and not _MIME_RE.fullmatch(m):
+        return False
+    ml = m.lower()
+    if ml.startswith("text/") or ml in _TEXT_LIKE_MIMES or ml.endswith(("+json", "+xml")):
+        return False
+    if prefixes is not None and not ml.startswith(prefixes):
+        return False
+    return True
+
+
+def _looks_binary_data_uri(v: str, prefixes: tuple[str, ...] | None = None) -> bool:
+    if len(v) <= 200 or not v.startswith("data:"):
+        return False
+    sep = v.find(";base64,", 5, 160)
+    if sep == -1:
+        return False
+    if not _is_binary_mime(v[5:sep], prefixes=prefixes):
+        return False
+    payload = v[sep + 8:]
+    return len(payload) > 100 and _looks_base64(payload)
+
+
+def _is_opaque_field(obj: dict, k: str, v, parent_key: str, path: str = "") -> bool:
+    """True only for known opaque/binary/encrypted API fields (images, PDFs, audio, video, thinking/reasoning/tool blobs)."""
     if not isinstance(v, str) or len(v) <= 200:
         return False
     otype = obj.get("type")
     if k == "data":
         # Anthropic image/document base64 source: {"source": {"type": "base64", "media_type": ..., "data": "..."}}
         if parent_key == "source" and otype == "base64":
-            return _looks_base64(v)
+            return _is_binary_mime(obj.get("media_type")) and _looks_base64(v)
         # Gemini inlineData / inline_data: {"inlineData": {"mimeType": "image/png", "data": "..."}}
         if parent_key in ("inlineData", "inline_data"):
             mime = obj.get("mimeType") if "mimeType" in obj else obj.get("mime_type")
-            if isinstance(mime, str) and mime and not mime.lower().startswith("text/"):
+            return _is_binary_mime(mime) and _looks_base64(v)
+        # MCP image / audio content block: {"type": "image"|"audio", "mimeType": "image/png"|"audio/wav", "data": "..."}
+        if otype == "image":
+            mime = obj.get("mimeType") if "mimeType" in obj else obj.get("mime_type")
+            return _is_binary_mime(mime, prefixes=("image/",)) and _looks_base64(v)
+        if otype == "audio":
+            mime = obj.get("mimeType") if "mimeType" in obj else obj.get("mime_type")
+            return _is_binary_mime(mime, prefixes=("audio/",)) and _looks_base64(v)
+        # OpenAI / OpenRouter input_audio: {"input_audio": {"data": "...", "format": "wav"}}
+        # or flat {"type": "input_audio", "data": "...", "format": "wav"}
+        if parent_key == "input_audio" or otype == "input_audio":
+            fmt = obj.get("format")
+            if isinstance(fmt, str) and _AUDIO_FORMAT_RE.fullmatch(fmt):
                 return _looks_base64(v)
-        # OpenAI input_audio: {"input_audio": {"data": "...", "format": "wav"}}
-        if parent_key == "input_audio" and isinstance(obj.get("format"), str):
+        # OpenAI Chat Completions assistant audio echoed back
+        if parent_key == "audio" and isinstance(obj.get("id"), str) and ("transcript" in obj or "expires_at" in obj):
             return _looks_base64(v)
         # Anthropic redacted_thinking / OpenRouter reasoning.encrypted
         if otype in ("redacted_thinking", "reasoning.encrypted"):
-            return _looks_opaque_blob(v)
+            return _looks_encrypted_blob(v)
+        return False
+    if k == "blob":
+        # MCP BlobResourceContents: {"uri": "...", "mimeType": "image/png", "blob": "..."}
+        if isinstance(obj.get("uri"), str):
+            mime = obj.get("mimeType") if "mimeType" in obj else obj.get("mime_type")
+            return _is_binary_mime(mime) and _looks_base64(v)
         return False
     if k == "signature":
         if otype == "thinking" or (isinstance(otype, str) and (otype == "reasoning" or otype.startswith("reasoning."))):
-            return _looks_opaque_blob(v)
+            return _looks_encrypted_blob(v)
         return False
     if k == "encrypted_content":
-        if isinstance(otype, str) and (otype == "reasoning" or otype.startswith("reasoning.")):
-            return _looks_opaque_blob(v)
+        if isinstance(otype, str) and (otype in _ENCRYPTED_CONTENT_TYPES or otype.startswith("reasoning.")):
+            return _looks_encrypted_blob(v)
+        return False
+    if k == "encrypted_index":
+        # Anthropic web search citation: {"type": "web_search_result_location", "encrypted_index": "..."}
+        if otype == "web_search_result_location":
+            return _looks_encrypted_blob(v)
+        return False
+    if k == "encrypted_stdout":
+        # Anthropic encrypted code execution result: {"type": "encrypted_code_execution_result", "encrypted_stdout": "..."}
+        if otype == "encrypted_code_execution_result":
+            return _looks_encrypted_blob(v)
         return False
     if k in ("thoughtSignature", "thought_signature"):
-        if "text" in obj or "thought" in obj or "functionCall" in obj or "function_call" in obj:
-            return _looks_opaque_blob(v)
+        # Native Gemini Part
+        if any(pk in obj for pk in _GEMINI_PART_KEYS):
+            return _looks_encrypted_blob(v)
+        # Gemini through OpenAI-compatible format: extra_content.google.thought_signature
+        if parent_key == "google" and (path == "extra_content.google" or path.endswith(".extra_content.google")):
+            return _looks_encrypted_blob(v)
         return False
-    if k == "url" and parent_key == "image_url" and v.startswith("data:image/") and ";base64," in v[:80]:
-        return _looks_base64(v.split(";base64,", 1)[1])
-    if k == "image_url" and otype == "input_image" and v.startswith("data:image/") and ";base64," in v[:80]:
-        return _looks_base64(v.split(";base64,", 1)[1])
+    if k == "file_data":
+        # OpenAI Chat Completions file.file_data and Responses API input_file.file_data (binary data URI only)
+        if parent_key == "file" or otype == "input_file":
+            return _looks_binary_data_uri(v)
+        return False
+    if k == "result":
+        # OpenAI Responses API image_generation_call base64 image result
+        if otype == "image_generation_call":
+            return _looks_base64(v)
+        return False
+    if k == "url":
+        if parent_key == "image_url":
+            return _looks_binary_data_uri(v, prefixes=("image/",))
+        if parent_key == "video_url":
+            return _looks_binary_data_uri(v, prefixes=("video/",))
+        return False
+    if k == "image_url":
+        if otype in ("input_image", "computer_screenshot"):
+            return _looks_binary_data_uri(v, prefixes=("image/",))
+        return False
+    if k == "audio_url":
+        if otype == "input_audio":
+            return _looks_binary_data_uri(v, prefixes=("audio/",))
+        return False
+    if k == "video_url":
+        if otype in ("input_video", "video_url"):
+            return _looks_binary_data_uri(v, prefixes=("video/",))
+        return False
     return False
 
 
@@ -142,7 +274,7 @@ def _iter_items(obj, path="", parent_key="", include_keys=False):
             if include_keys and isinstance(k, str):
                 kpath = f"{path}.<key>" if path else "<key>"
                 yield kpath, k, True, child
-            if _is_opaque_field(obj, k, v, parent_key):
+            if _is_opaque_field(obj, k, v, parent_key, path):
                 continue
             yield from _iter_items(v, child, k, include_keys=include_keys)
     elif isinstance(obj, list):
