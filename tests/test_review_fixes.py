@@ -879,3 +879,184 @@ def test_round2_opaque_shapes_pass_with_real_model(conf):
                 assert r.status == 400, f"real-model missed readable secret in {name}"
             assert len(h.received) == expected
     run(go())
+
+
+# ---------------------------------------------------------------------------
+# Round 3: binary MIME types with bounded audio/media parameters
+# ---------------------------------------------------------------------------
+
+ROUND3_MIME_PARAM_SHAPES = [
+    ("gem_inline_audio_param", lambda v: {
+        "contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": "audio/pcm;rate=16000", "data": v}}]}],
+    }),
+    ("gem_inline_L16_param", lambda v: {
+        "contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "audio/L16;codec=pcm;rate=24000", "data": v}},
+        ]}],
+    }),
+    ("gem_inline_webm_param", lambda v: {
+        "contents": [{"role": "user", "parts": [
+            {"inlineData": {"mimeType": "audio/webm;codecs=opus", "data": v}},
+        ]}],
+    }),
+    ("data_uri_webm_param", lambda v: {
+        "input": [{"role": "user", "content": [
+            {"type": "input_audio", "audio_url": f"data:audio/webm;codecs=opus;base64,{v}"},
+        ]}],
+    }),
+]
+
+
+@pytest.mark.parametrize("name,builder", ROUND3_MIME_PARAM_SHAPES, ids=[x[0] for x in ROUND3_MIME_PARAM_SHAPES])
+def test_round3_mime_param_shapes_pass_with_random_blobs(conf, name, builder):
+    blobs = _rand_blobs(seed=303, sizes=(400, 3000))
+
+    async def go():
+        async with Harness("block") as h:
+            for b in blobs:
+                r = await h.post(builder(b))
+                assert r.status == 200, f"{name} falsely blocked: {r.text}"
+            assert len(h.received) == len(blobs)
+    run(go())
+
+
+@pytest.mark.parametrize("name,builder", ROUND3_MIME_PARAM_SHAPES, ids=[x[0] for x in ROUND3_MIME_PARAM_SHAPES])
+def test_round3_readable_secret_in_mime_param_shapes_caught_in_all_modes(conf, name, builder):
+    def payload(k: str):
+        return builder(_pad(name) + f"AWS_ACCESS_KEY_ID={k}\n")
+
+    async def go():
+        k = fakekeys.aws_key()
+        async with Harness("block") as h:
+            r = await h.post(payload(k))
+            assert r.status == 400 and h.received == [] and k not in r.text and k not in conf_text(conf)
+        k = fakekeys.aws_key()
+        async with Harness("redact") as h:
+            r = await h.post(payload(k))
+            assert r.status == 200
+            sent = h.received[0].decode()
+            assert "[REDACTED:aws_access_key_id:" in sent and k not in sent and k not in conf_text(conf)
+        k = fakekeys.aws_key()
+        async with Harness("ask", "--ask-timeout", "0.3") as h:
+            r = await h.post(payload(k))
+            assert r.status == 400 and h.received == [] and k not in conf_text(conf)
+        k = fakekeys.aws_key()
+        raw = json.dumps(payload(k)).encode()
+        async with Harness("observe") as h:
+            r = await h.post(data=raw, headers={"Content-Type": "application/json"})
+            assert r.status == 200 and h.received == [raw]
+            lines = await h.wait_log(lambda d: d.get("action") == "observed")
+            assert lines[0]["findings"][0]["class"] == "aws_access_key_id"
+            assert k not in conf_text(conf)
+    run(go())
+
+
+def test_round3_mime_param_validation_and_scanned_cases(conf):
+    blob = _fake_b64(400)
+
+    # Valid parameterized binary MIME types (quoted, spaced, mixed-case, up to 4 params, audio/L16, data URI)
+    allowed_mimes = [
+        "audio/pcm;rate=16000",
+        "audio/pcm; rate=16000",
+        "audio/L16;codec=pcm;rate=24000",
+        'audio/L16; CODEC="pcm"; Rate=24000; Channels=2; BITRATE=768000',
+        'audio/webm; codecs="opus"',
+        'audio/mp4; codecs="mp4a.40.2"; rate=48000; channels=2; bitrate=128000',
+        "audio/ogg;codecs=vorbis,opus",
+    ]
+    for mime in allowed_mimes:
+        assert scan._is_binary_mime(mime), f"should be binary MIME: {mime}"
+        assert scan._is_binary_mime(mime, prefixes=("audio/",)), f"should match audio prefix: {mime}"
+        body = {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": mime, "data": blob}}]}]}
+        segs = [s for _, s in scan.segments(body)]
+        assert not any(blob in s for s in segs), f"valid binary MIME was scanned: {mime}"
+        uri_body = {"input": [{"role": "user", "content": [
+            {"type": "input_audio", "audio_url": f"data:{mime};base64,{blob}"},
+        ]}]}
+        segs_uri = [s for _, s in scan.segments(uri_body)]
+        assert not any(blob in s for s in segs_uri), f"valid binary data URI was scanned: {mime}"
+
+    # Text types with parameters, unknown parameter names, >4 parameters, over-long or malformed values -> MUST be scanned
+    rejected_mimes = [
+        "text/plain;rate=1",
+        "text/csv;codecs=utf8",
+        "application/json;rate=1",
+        "application/xml;rate=1",
+        "image/svg+xml;rate=1",
+        "audio/pcm;name=clip.pcm",
+        "application/pdf;name=a.pdf",
+        "audio/webm;charset=utf-8",
+        "audio/pcm;rate=12345678901234567",        # 17 chars (max 16)
+        'audio/webm;codecs="12345678901234567"',   # 17 chars quoted
+        "audio/pcm;rate=",                         # empty value
+        'audio/pcm;rate=""',                       # empty quoted value
+        "audio/pcm;rate=16000;",                   # trailing semicolon
+        "audio/pcm;rate=16_000",                   # underscore disallowed in value
+        "audio/pcm;codec=pcm;rate=16000;channels=1;bitrate=256;rate=8000",  # 5 params (max 4)
+    ]
+    for mime in rejected_mimes:
+        assert not scan._is_binary_mime(mime), f"must NOT be treated as binary MIME: {mime}"
+        body = {"contents": [{"role": "user", "parts": [{"inlineData": {"mimeType": mime, "data": blob}}]}]}
+        segs = [s for _, s in scan.segments(body)]
+        assert any(blob in s for s in segs), f"rejected MIME was wrongly skipped: {mime}"
+        uri_body = {"input": [{"role": "user", "content": [
+            {"type": "input_file", "filename": "x.bin", "file_data": f"data:{mime};base64,{blob}"},
+        ]}]}
+        segs_uri = [s for _, s in scan.segments(uri_body)]
+        assert any(blob in s for s in segs_uri), f"rejected data URI MIME was wrongly skipped: {mime}"
+
+    # End-to-end block check: base64-encoded secret inside text type with param, unknown param, and over-long value
+    async def go():
+        seen_keys = []
+        async with Harness("block") as h:
+            for mime in ("text/plain;rate=1", "application/json;rate=1", "audio/pcm;name=clip.pcm",
+                         "audio/pcm;rate=12345678901234567"):
+                k = fakekeys.aws_key()
+                seen_keys.append(k)
+                b64_sec = base64.b64encode((_pad("r3") + f"AWS_ACCESS_KEY_ID={k}\n").encode()).decode("ascii")
+                r = await h.post({"contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": mime, "data": b64_sec}},
+                ]}]})
+                assert r.status == 400, f"expected 400 for inlineData mime={mime}, got {r.status}"
+                r2 = await h.post({"input": [{"role": "user", "content": [
+                    {"type": "input_file", "filename": "f", "file_data": f"data:{mime};base64,{b64_sec}"},
+                ]}]})
+                assert r2.status == 400, f"expected 400 for data URI mime={mime}, got {r2.status}"
+                assert k not in r.text and k not in r2.text
+            assert h.received == []
+            cfg_txt = conf_text(conf)
+            assert all(sec not in cfg_txt for sec in seen_keys)
+    run(go())
+
+
+@pytest.mark.skipif(not os.environ.get("LLM_GUARD_TEST_MODEL"), reason="set LLM_GUARD_TEST_MODEL to a model directory")
+def test_round3_mime_param_shapes_pass_with_real_model(conf):
+    model = os.environ["LLM_GUARD_TEST_MODEL"]
+    blobs = _rand_blobs(seed=20263, sizes=(400, 3000, 30000))
+
+    async def go():
+        async with Harness("block", "--model", model) as h:
+            assert h.guard.model_ok
+            expected = 0
+            for name, builder in ROUND3_MIME_PARAM_SHAPES:
+                for b in blobs:
+                    r = await h.post(builder(b))
+                    assert r.status == 200, f"real-model false alarm on {name}: {r.text}"
+                    expected += 1
+            assert len(h.received) == expected
+            # Readable fake key in every shape is still blocked by the real model
+            for name, builder in ROUND3_MIME_PARAM_SHAPES:
+                k = fakekeys.aws_key()
+                r = await h.post(builder(_pad(name) + f"AWS_ACCESS_KEY_ID={k}\n"))
+                assert r.status == 400, f"real-model missed readable secret in {name}"
+            # Text MIME with param, unknown param, and over-long param value remain scanned and blocked
+            for mime in ("text/plain;rate=1", "application/json;rate=1", "audio/pcm;name=a.pcm",
+                         "audio/pcm;rate=12345678901234567"):
+                k = fakekeys.aws_key()
+                b64_sec = base64.b64encode((_pad("r3m") + f"AWS_ACCESS_KEY_ID={k}\n").encode()).decode("ascii")
+                r = await h.post({"contents": [{"role": "user", "parts": [
+                    {"inlineData": {"mimeType": mime, "data": b64_sec}},
+                ]}]})
+                assert r.status == 400, f"real-model missed base64 secret for mime={mime}"
+            assert len(h.received) == expected
+    run(go())

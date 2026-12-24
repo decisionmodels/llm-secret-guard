@@ -84,6 +84,8 @@ class Finding:
 B64_OPAQUE_RE = re.compile(r"[A-Za-z0-9+/_\-][A-Za-z0-9+/_\-\r\n]*={0,2}")
 _ENC_SEG_RE = re.compile(r"[A-Za-z0-9+/_\-]+={0,2}")
 _MIME_RE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,31}/[a-z0-9][a-z0-9.+-]{0,95}")
+_MIME_PARAM_NAMES = frozenset({"codec", "codecs", "rate", "channels", "bitrate"})
+_MIME_PARAM_RE = re.compile(r" *([A-Za-z]+)=(?:\"([A-Za-z0-9.,+-]{1,16})\"|([A-Za-z0-9.,+-]{1,16}))")
 _AUDIO_FORMAT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,15}")
 _TEXT_LIKE_MIMES = frozenset({
     "application/json",
@@ -146,12 +148,20 @@ def _is_binary_mime(mime, prefixes: tuple[str, ...] | None = None) -> bool:
     if not isinstance(mime, str):
         return False
     m = mime.strip()
-    if m != "audio/L16" and not _MIME_RE.fullmatch(m):
+    parts = m.split(";")
+    if len(parts) > 5:
         return False
-    ml = m.lower()
-    if ml.startswith("text/") or ml in _TEXT_LIKE_MIMES or ml.endswith(("+json", "+xml")):
+    base = parts[0]
+    if base != "audio/L16" and not _MIME_RE.fullmatch(base):
         return False
-    if prefixes is not None and not ml.startswith(prefixes):
+    for param in parts[1:]:
+        pm = _MIME_PARAM_RE.fullmatch(param)
+        if not pm or pm.group(1).lower() not in _MIME_PARAM_NAMES:
+            return False
+    bl = base.lower()
+    if bl.startswith("text/") or bl in _TEXT_LIKE_MIMES or bl.endswith(("+json", "+xml")):
+        return False
+    if prefixes is not None and not bl.startswith(prefixes):
         return False
     return True
 
@@ -159,7 +169,7 @@ def _is_binary_mime(mime, prefixes: tuple[str, ...] | None = None) -> bool:
 def _looks_binary_data_uri(v: str, prefixes: tuple[str, ...] | None = None) -> bool:
     if len(v) <= 200 or not v.startswith("data:"):
         return False
-    sep = v.find(";base64,", 5, 160)
+    sep = v.find(";base64,", 5, 260)
     if sep == -1:
         return False
     if not _is_binary_mime(v[5:sep], prefixes=prefixes):
