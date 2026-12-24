@@ -212,10 +212,11 @@ class Scanner:
             self.cache.popitem(last=False)
 
     def history_paths(self, body: dict, tail: int):
-        """Message paths older than the last `tail` messages: already sent in earlier turns of this conversation."""
+        """Message paths older than the last `tail` messages: eligible for deferral only when cold_chars > 0."""
         out = set()
         if not isinstance(body, dict):
             return out
+        tail = max(0, tail)
         for k in ("messages", "input", "contents"):
             v = body.get(k)
             if isinstance(v, list) and len(v) > tail:
@@ -223,15 +224,15 @@ class Scanner:
         return out
 
     def scan(self, body: dict, cold_chars: int = 0, tail: int = 4):
-        """cold_chars > 0: if the unseen text exceeds it (guard meets a long conversation for the first time), only the system
-        prompt and the last `tail` messages are scanned now; older history is returned in stats["deferred"] for a
-        background scan (it was already sent in earlier turns, blocking it now would protect nothing)."""
+        """cold_chars > 0: opt-in deferral when unseen text exceeds the limit; only the system prompt and the last
+        `tail` messages are scanned synchronously, while older items are returned in stats["deferred"] for a
+        background scan. Default is 0 (always scan all unseen text synchronously before forwarding)."""
         t = time.perf_counter()
         findings, n_seg, n_new, chars_new = [], 0, 0, 0
         deferred = []
         hist = set()
         segs = [(p, s, self.seg_key(s)) for p, s in segments(body)]
-        if cold_chars:
+        if cold_chars > 0:
             unseen = sum(len(s) for _, s, k in segs if k not in self.cache)
             if unseen > cold_chars:
                 hist = self.history_paths(body, tail)

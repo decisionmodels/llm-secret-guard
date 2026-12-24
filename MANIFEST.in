@@ -1,4 +1,4 @@
-include LICENSE NOTICE README.md SECURITY.md
+include LICENSE NOTICE README.md SECURITY.md CHANGELOG.md
 include llm_secret_guard/model_manifest.json
 include llm_secret_guard/bip39_english.txt
 prune build

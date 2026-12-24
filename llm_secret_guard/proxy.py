@@ -48,6 +48,15 @@ NO_MODEL_WARNING = (
     "Install the model with `llm-secret-guard fetch-model`, and until then stay in observe mode (--mode observe).")
 
 
+def cold_chars_warning(mode: str, cold_chars: int, sync_tail: int) -> str:
+    return (
+        f"llm-secret-guard: WARNING --cold-chars={cold_chars} is enabled in {mode} mode. When a request carries more than\n"
+        f"{cold_chars} unseen characters, messages older than the last --sync-tail ({sync_tail}) are deferred to background\n"
+        f"scanning and forwarded BEFORE scanning (a turn that adds more than {sync_tail} new messages, such as parallel tool\n"
+        f"results, can bypass {mode} mode). Leave --cold-chars at 0 (the default) to scan all unseen text before forwarding."
+    )
+
+
 class TooLarge(Exception):
     """A request body expanded beyond the decompression cap."""
 
@@ -448,9 +457,12 @@ def build(argv=None):
     ap.add_argument("--no-cache-file", action="store_true", help="keep the scan cache in memory only")
     ap.add_argument("--no-prefilter", action="store_true", help="send every candidate to the model")
     ap.add_argument("--quiet", action="store_true", help="no per-request console line")
-    ap.add_argument("--cold-chars", type=int, default=60000,
-                    help="unseen text above this -> scan only system + last --sync-tail messages now, older history in background (0 = always all)")
-    ap.add_argument("--sync-tail", type=int, default=4)
+    ap.add_argument("--cold-chars", type=int, default=0,
+                    help="opt-in background history deferral threshold in chars (default 0: always scan all unseen text "
+                         "before forwarding; values > 0 defer messages older than --sync-tail when unseen text exceeds "
+                         "this limit and weaken block/redact/ask)")
+    ap.add_argument("--sync-tail", type=int, default=4,
+                    help="number of trailing messages kept synchronous when --cold-chars > 0 (default %(default)s)")
     ap.add_argument("--allow-unscannable", action="store_true",
                     help="forward request bodies that cannot be scanned (not JSON, undecodable, too large) with a warning "
                          "instead of refusing them (block/redact/ask modes refuse by default; observe always forwards)")
@@ -459,6 +471,10 @@ def build(argv=None):
     # local debugging only: stores 40 characters of context per finding in the log; hidden from --help on purpose
     ap.add_argument("--explain", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.cold_chars < 0:
+        ap.error("--cold-chars must be >= 0")
+    if a.sync_tail < 0:
+        ap.error("--sync-tail must be >= 0")
     g = Guard(a)
     # auto_decompress=False: the guard decodes gzip/zstd itself, with a size cap (aiohttp would inflate without limit)
     app = web.Application(client_max_size=256 * 1024 * 1024, handler_args={"auto_decompress": False})
@@ -476,6 +492,8 @@ def main(argv=None):
           f"log={g.log_path}", file=sys.stderr, flush=True)
     if not g.model_ok:
         print(NO_MODEL_WARNING, file=sys.stderr, flush=True)
+    if g.mode != "observe" and g.cold_chars > 0:
+        print(cold_chars_warning(g.mode, g.cold_chars, g.sync_tail), file=sys.stderr, flush=True)
     print(f"approval token for `ask` mode (header X-Guard-Token): {g.token}", file=sys.stderr, flush=True)
     web.run_app(app, host="127.0.0.1", port=a.port, print=None, access_log=None)
 
