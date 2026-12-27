@@ -15,7 +15,7 @@ from . import detect
 
 import re
 KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.\-]{1,60})[\"']?\s*(?:=>|:=|=|:)\s*[\"']?$")
-KNOWN_FORMAT_FLOOR = 0.0  # set > 0 to force known-format hits to block regardless of the model
+KNOWN_FORMAT_FLOOR = 1.0  # floor for unambiguous non-placeholder exact key formats (set 0.0 to disable)
 CACHE_FORMAT = "v3"  # bump when the cache key or entry layout changes (v1/v2 keys were unsalted SHA-256)
 MAX_FILE_BYTES = 50 * 1024 * 1024  # log and scan cache are rotated (one .1 file kept) above this size
 
@@ -389,7 +389,7 @@ class Scanner:
             probs = [1.0 if c.rule_secret else 0.0 for c in cands]
         out = []
         for c, p in zip(cands, probs):
-            if KNOWN_FORMAT_FLOOR and c.strength == 3:
+            if KNOWN_FORMAT_FLOOR and c.exact_format:
                 p = max(p, KNOWN_FORMAT_FLOOR)
             if p >= self.threshold:
                 v = text[c.start:c.end]

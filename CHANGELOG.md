@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.2 — Unreleased (staged)
+
+### Security
+- **Stop the model from overruling exact, unambiguous key formats (`KNOWN_FORMAT_FLOOR = 1.0`).**
+  Previously (`KNOWN_FORMAT_FLOOR = 0.0`), the ONNX model could suppress exact vendor key formats (`AKIA`, `ghp_`, `sk-proj-`, `sk-ant-`, `AIza`, `sk_live_`, etc.) and private key blocks in noisy or sparse contexts such as CSV files containing UUIDs, JSON fields, tool-call argument strings, bare strings, file paths, `note=K` assignments, or URL paths. Unambiguous, non-placeholder vendor formats and PEM/OpenSSH/PGP private key blocks (including unencrypted OpenSSH ed25519/RSA keys, JSON-escaped `\n`/`\r`/`\t` PEM bodies, passphrase-protected PKCS#1 blocks with `Proc-Type:`/`DEK-Info:` headers, and PGP private key blocks with armor headers) now carry `exact_format = True` and are floored to `1.0` so the model cannot overrule them, while generic high-entropy tokens, JWTs, BIP39 word runs, Discord tokens, official documentation samples (including AWS, Stripe, GitHub `gho_`, and Azurite emulator samples), and obvious placeholders remain model-scored to avoid false alarms on benign docs, fixtures, and hashes. Allowlisting (`llm-secret-guard allow <fp>`) continues to override the floor for the matched finding fingerprint (which covers the matched span and can vary by surrounding context).
+- **Broadened exact-format matching for modern keys, escaped/URL-encoded boundaries, and hyphen-capable formats.**
+  Added a prefixed rule for modern OpenAI keys (`sk-proj-`, `sk-svcacct-`, `sk-admin-`) without the legacy `T3BlbkFJ` marker, widened AWS access key IDs from `[A-Z2-7]{16}` to `[A-Z0-9]{16}` (keeping digitless `ASIA` all-caps words model-scored), accepted bare keys directly after escaped line breaks (`\n`, `\r`, `\t`, as in OpenAI tool-call argument JSON strings) or URL-encoded `%XX` escapes, and replaced trailing `\b` with `(?![A-Za-z0-9])` on fixed-length hyphen-capable patterns (`gcp_api_key`, `gitlab_token`, `telegram_bot_token`, `sendgrid_key`) so both keys ending in `-` and keys followed by `-` (such as `/backup/<key>-old`) match reliably.
+- **Bumped `RULES_VERSION` (`2026-12-27.1`)** so cached `"no findings"` entries written by `0.3.1` or earlier cannot keep hiding exact-format keys after upgrading.
+
+### Upgrading
+- **Restart the guard after upgrading** so the running background service picks up `0.3.2` and the new cache version (`2026-12-27.1`).
+
 ## 0.3.1 — 2026-12-27
 
 ### Security

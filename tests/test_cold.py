@@ -109,8 +109,8 @@ API_BUILDERS = [
 ]
 
 
-def test_version_constant_is_0_3_1():
-    assert __version__ == "0.3.1"
+def test_version_constant_is_0_3_2():
+    assert __version__ == "0.3.2"
 
 
 @pytest.mark.parametrize("mode", ["observe", "block", "redact", "ask"])

@@ -7,6 +7,7 @@ by candidate recall, so candidate extraction is deliberately broad and the rule 
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import re
@@ -14,7 +15,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RULES_VERSION = "2026-12-24.1"  # bump on any rule change: scan caches are keyed by it
+RULES_VERSION = "2026-12-27.1"  # bump on any rule change: scan caches are keyed by it
 DEFAULT_MAX_CANDIDATES = 5000
 
 
@@ -43,6 +44,7 @@ class Cand:
     cls: str = ""            # best guess class from the strongest rule
     rule_secret: bool = False
     strength: int = 0        # 3 = known format, 2 = keyword/structure, 1 = entropy/prose only
+    exact_format: bool = False  # True for unambiguous, non-placeholder vendor formats / PEM keys
 
     def merge(self, o: "Cand"):
         self.start, self.end = min(self.start, o.start), max(self.end, o.end)
@@ -50,41 +52,98 @@ class Cand:
         if o.strength > self.strength:
             self.cls, self.strength = o.cls, o.strength
         self.rule_secret = self.rule_secret or o.rule_secret
+        self.exact_format = self.exact_format or o.exact_format
 
 
 # ---- known formats (strength 3, rule verdict = secret) ----
+LB = r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt])|(?<=%[0-9A-Fa-f][0-9A-Fa-f]))"
 PREFIX_RULES = [
-    ("aws_access_key_id", r"\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b"),
-    ("gcp_api_key", r"\bAIza[0-9A-Za-z_\-]{35}\b"),
-    ("openai_api_key", r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{16,200}T3BlbkFJ[A-Za-z0-9_\-]{16,200}"),
-    ("anthropic_api_key", r"\bsk-ant-(?:api03|admin01|oat01|ort01)-[A-Za-z0-9_\-]{80,120}"),
-    ("hf_token", r"\bhf_[A-Za-z]{34}\b"),
-    ("openrouter_key", r"\bsk-or-v1-[0-9a-f]{64}\b"),
-    ("groq_key", r"\bgsk_[A-Za-z0-9]{52}\b"),
-    ("xai_key", r"\bxai-[A-Za-z0-9]{80}\b"),
-    ("github_token", r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b"),
-    ("github_token", r"\bgithub_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}\b"),
-    ("gitlab_token", r"\bglpat-[A-Za-z0-9_\-]{20}\b"),
-    ("stripe_secret_key", r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,99}\b"),
-    ("stripe_webhook_secret", r"\bwhsec_[A-Za-z0-9]{32,}\b"),
-    ("slack_bot_token", r"\bxox[abposr]-(?:2-)?[0-9]{8,13}-[0-9]{8,13}-[A-Za-z0-9]{20,40}\b"),
+    ("aws_access_key_id", LB + r"(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"),
+    ("gcp_api_key", LB + r"AIza[0-9A-Za-z_\-]{35}(?![A-Za-z0-9])"),
+    ("openai_api_key", LB + r"sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{16,200}T3BlbkFJ[A-Za-z0-9_\-]{16,200}"),
+    ("openai_api_key", LB + r"sk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{32,200}"),
+    ("anthropic_api_key", LB + r"sk-ant-(?:api03|admin01|oat01|ort01)-[A-Za-z0-9_\-]{80,120}"),
+    ("hf_token", LB + r"hf_[A-Za-z]{34}\b"),
+    ("openrouter_key", LB + r"sk-or-v1-[0-9a-f]{64}\b"),
+    ("groq_key", LB + r"gsk_[A-Za-z0-9]{52}\b"),
+    ("xai_key", LB + r"xai-[A-Za-z0-9]{80}\b"),
+    ("github_token", LB + r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b"),
+    ("github_token", LB + r"github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59}\b"),
+    ("gitlab_token", LB + r"glpat-[A-Za-z0-9_\-]{20}(?![A-Za-z0-9])"),
+    ("stripe_secret_key", LB + r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,99}\b"),
+    ("stripe_webhook_secret", LB + r"whsec_[A-Za-z0-9]{32,}\b"),
+    ("slack_bot_token", LB + r"xox[abposr]-(?:2-)?[0-9]{8,13}-[0-9]{8,13}-[A-Za-z0-9]{20,40}\b"),
     ("slack_webhook_url", r"https://hooks\.slack\.com/services/T[A-Z0-9]{6,12}/B[A-Z0-9]{6,12}/[A-Za-z0-9]{20,30}"),
-    ("discord_bot_token", r"\b[MNO][A-Za-z0-9_\-]{23,27}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,40}\b"),
-    ("telegram_bot_token", r"\b[0-9]{8,10}:AA[A-Za-z0-9_\-]{33}\b"),
-    ("sendgrid_key", r"\bSG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}\b"),
-    ("npm_token", r"\bnpm_[A-Za-z0-9]{36}\b"),
-    ("pypi_token", r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,}"),
-    ("jwt_token", r"\beyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{16,}"),
-    ("azure_connection_string", r"DefaultEndpointsProtocol=https?;AccountName=[^;\s]+;AccountKey=[A-Za-z0-9+/=]{40,}[^\s\"']*"),
+    ("discord_bot_token", LB + r"[MNO][A-Za-z0-9_\-]{23,27}\.[A-Za-z0-9_\-]{6}\.[A-Za-z0-9_\-]{27,40}\b"),
+    ("telegram_bot_token", LB + r"[0-9]{8,10}:AA[A-Za-z0-9_\-]{33}(?![A-Za-z0-9])"),
+    ("sendgrid_key", LB + r"SG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}(?![A-Za-z0-9])"),
+    ("npm_token", LB + r"npm_[A-Za-z0-9]{36}\b"),
+    ("pypi_token", LB + r"pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,}"),
+    ("jwt_token", LB + r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{16,}"),
+    ("azure_connection_string", r"DefaultEndpointsProtocol=https?;AccountName=[^;\s]+;AccountKey=[A-Za-z0-9+/=]{40,}[^\s\"'\\]*"),
     ("slack_webhook_url", r"https://discord(?:app)?\.com/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{60,70}"),
 ]
 PREFIX_RE = [(c, re.compile(p)) for c, p in PREFIX_RULES]
-NEEDLES = {"aws_access_key_id": ("AKIA", "ASIA", "ABIA", "ACCA"), "gcp_api_key": ("AIza",), "openai_api_key": ("T3BlbkFJ",),
+NEEDLES = {"aws_access_key_id": ("AKIA", "ASIA", "ABIA", "ACCA"), "gcp_api_key": ("AIza",),
+           "openai_api_key": ("T3BlbkFJ", "sk-proj-", "sk-svcacct-", "sk-admin-"),
            "anthropic_api_key": ("sk-ant-",), "hf_token": ("hf_",), "openrouter_key": ("sk-or-v1-",), "groq_key": ("gsk_",),
            "xai_key": ("xai-",), "github_token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"), "gitlab_token": ("glpat-",),
            "stripe_secret_key": ("_live_", "_test_"), "stripe_webhook_secret": ("whsec_",), "slack_bot_token": ("xox",),
            "slack_webhook_url": ("hooks.slack.com", "/api/webhooks/"), "telegram_bot_token": (":AA",), "sendgrid_key": ("SG.",),
            "npm_token": ("npm_",), "pypi_token": ("pypi-",), "jwt_token": ("eyJ",), "azure_connection_string": ("AccountKey=",)}
+
+# Exact, unambiguous secret formats that cannot be overruled by the model when non-placeholder.
+# Deliberately excludes jwt_token (common in docs/ID tokens/tests), seed_phrase (BIP39 prose), and
+# discord_bot_token (no vendor prefix) as well as all generic/entropy/keyword rules.
+EXACT_FORMAT_CLASSES = frozenset({
+    "aws_access_key_id",
+    "gcp_api_key",
+    "openai_api_key",
+    "anthropic_api_key",
+    "hf_token",
+    "openrouter_key",
+    "groq_key",
+    "xai_key",
+    "github_token",
+    "gitlab_token",
+    "stripe_secret_key",
+    "stripe_webhook_secret",
+    "slack_bot_token",
+    "slack_webhook_url",
+    "telegram_bot_token",
+    "sendgrid_key",
+    "npm_token",
+    "pypi_token",
+    "azure_connection_string",
+    "private_key_pem",
+    "ssh_private_key",
+})
+# SHA-256 hashes of official verbatim public documentation sample keys (AWS / Stripe / GitHub / Azurite) so no key-shaped literal sits here.
+DOC_EXAMPLE_SHA256 = frozenset({
+    "1a5d44a2dca19669d72edf4c4f1c27c4c1ca4b4408fbb17f6ce4ad452d78ddb3",  # AWS docs AKIA sample
+    "cb20d34a7adda2f5d2043836051e242fd4c2b233e02c80c91fe9d5af9b100574",  # AWS docs ASIA sample
+    "c6ea27c534f993d31f0aef882e3d200e7b87470c379ae79c8f9b19d3bd363dc9",  # AWS docs AKIA secondary sample
+    "2cafc0970149a84f3b9e62eaf169f36f59907a3b3e31f7b82e68c69cd27f7326",  # Stripe docs sk_test sample 1
+    "f2d6ca16515033e5dce14eba840b979d27b5cbae24bb3e5bf484339667f86397",  # Stripe docs sk_test sample 2
+    "bc3ae723f57c6b9e3fd80b699fcc420f6074b0b1718039669d22631d508ac0a7",  # GitHub OAuth docs gho_ sample
+    "0011cc25eb4320717494d2703e8cba85743e71b500283c21c8b88147992f9059",  # Microsoft Azurite emulator AccountKey
+})
+EXACT_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:example|placeholder|changeme|dummy|redacted|your[_-]?key|your[_-]?token|"
+    r"insert[_-]?here|not[_-]?a[_-]?key|fake[_-]?key|test[_-]?key|test[_-]?token|"
+    r"sample[_-]?key|unit[_-]?test|mock[_-]?key|for[_-]?testing)"
+)
+EXACT_PLACEHOLDER_PREFIX_RE = re.compile(r"(?i)^(?:test|fake|dummy|sample|mock|invalid|your)[_-]")
+REPEAT_RUN_RE = re.compile(r"(.)\1{7,}")
+PEM_REPEAT_RUN_RE = re.compile(r"(.)\1{15,}")
+SEQUENTIAL_RUNS = ("01234567", "12345678", "23456789", "abcdefgh", "qwertyui")
+PEM_BODY_RE = re.compile(r"-----BEGIN [^-]+-----([\s\S]*)-----END [^-]+-----")
+PEM_ESCAPED_WS_RE = re.compile(r"\\+[nrt]")
+PEM_HEADER_LINE_RE = re.compile(r"(?m)^[ \t+]*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset|MessageID):[ \t]*.*$")
+PEM_B64_RE = re.compile(r"^[A-Za-z0-9+/=_\-]+$")
+AZURE_ACCOUNT_KEY_RE = re.compile(r"AccountKey=([^;\s\"'\\]+)")
+SLUG_BODY_RE = re.compile(r"^(?:[a-z]{2,}|[A-Z][a-z]{2,})(?:[-_](?:[a-z]{2,}|[A-Z][a-z]{2,}|[0-9]{1,4})){3,}$")
+WORDY_CHECK_CLASSES = frozenset({"openai_api_key", "anthropic_api_key", "gitlab_token", "gcp_api_key"})
 
 PEM_RE = re.compile(r"-----BEGIN ((?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?)-----[\s\S]{16,9000}?-----END \1-----")
 URL_CRED_RE = re.compile(r"\b[a-z][a-z0-9+.\-]{1,20}://([^\s:/@\"'<>]{0,64}):([^\s@\"'<>]{1,128})@[^\s\"'<>]+")
@@ -223,21 +282,101 @@ def wordy_token(v: str) -> bool:
     return rand == 0 or words > rand
 
 
+def _exact_payload(cls: str, val: str) -> str:
+    """Return the variable/secret payload portion of an exact-format match (stripping fixed vendor prefixes/headers)."""
+    if cls == "aws_access_key_id":
+        return val[4:]
+    if cls == "gcp_api_key":
+        return val[4:]
+    if cls == "openai_api_key":
+        body = re.sub(r"^sk-(?:proj-|svcacct-|admin-)?", "", val)
+        return body.replace("T3BlbkFJ", "")
+    if cls == "anthropic_api_key":
+        return re.sub(r"^sk-ant-(?:api03|admin01|oat01|ort01)-", "", val)
+    if cls == "hf_token":
+        return val[3:]
+    if cls == "openrouter_key":
+        return val[9:]
+    if cls in ("groq_key", "xai_key", "npm_token"):
+        return val[4:]
+    if cls == "github_token":
+        return re.sub(r"^(?:ghp|gho|ghu|ghs|ghr|github_pat)_", "", val).replace("_", "")
+    if cls == "gitlab_token":
+        return val[6:]
+    if cls == "stripe_secret_key":
+        return re.sub(r"^(?:sk|rk)_(?:live|test)_", "", val)
+    if cls == "stripe_webhook_secret":
+        return val[6:]
+    if cls == "slack_bot_token":
+        return val.rsplit("-", 1)[-1]
+    if cls == "slack_webhook_url":
+        return val.rsplit("/", 1)[-1]
+    if cls == "telegram_bot_token":
+        return val.split(":AA", 1)[-1]
+    if cls == "sendgrid_key":
+        return val[3:].replace(".", "")
+    if cls == "pypi_token":
+        return val[len("pypi-AgEIcHlwaS5vcmc"):] if val.startswith("pypi-AgEIcHlwaS5vcmc") else val[5:]
+    if cls == "azure_connection_string":
+        m = AZURE_ACCOUNT_KEY_RE.search(val)
+        return m.group(1) if m else ""
+    if cls in ("private_key_pem", "ssh_private_key"):
+        m = PEM_BODY_RE.search(val)
+        if not m:
+            return ""
+        b = PEM_ESCAPED_WS_RE.sub("\n", m.group(1))  # JSON-escaped line breaks
+        b = PEM_HEADER_LINE_RE.sub("", b)  # PKCS#1 / PGP armor headers
+        return "".join(b.split())
+    return val
+
+
+def is_exact_format_secret(cls: str, val: str) -> bool:
+    """True when `val` matches an unambiguous vendor secret format (or PEM private key) and is NOT an obvious
+    placeholder, documentation sample, repeated-char dummy, or all-caps English word."""
+    if cls not in EXACT_FORMAT_CLASSES:
+        return False
+    if hashlib.sha256(val.encode()).hexdigest() in DOC_EXAMPLE_SHA256:
+        return False
+    body = _exact_payload(cls, val)
+    if len(body) < 12:
+        return False
+    if hashlib.sha256(body.encode()).hexdigest() in DOC_EXAMPLE_SHA256:
+        return False
+    pem = cls in ("private_key_pem", "ssh_private_key")  # OpenSSH header itself holds a run of nine "A"
+    if pem and not PEM_B64_RE.fullmatch(body):
+        return False
+    if cls == "aws_access_key_id" and val.startswith("ASIA") and not any(ch.isdigit() for ch in body):
+        return False  # all-caps words like ASIAPACIFICREGIONONE stay model-scored
+    if cls == "slack_bot_token" and "-00000000" in val:
+        return False
+    if shannon(body) < 2.4 or (PEM_REPEAT_RUN_RE if pem else REPEAT_RUN_RE).search(body):
+        return False
+    low = body.lower()
+    if any(seq in low for seq in SEQUENTIAL_RUNS):
+        return False
+    if EXACT_PLACEHOLDER_RE.search(body) or EXACT_PLACEHOLDER_PREFIX_RE.match(body):
+        return False
+    if cls in WORDY_CHECK_CLASSES and SLUG_BODY_RE.match(body):
+        return False
+    return True
+
+
 def extract(text: str, max_candidates: int | None = DEFAULT_MAX_CANDIDATES) -> list[Cand]:
     cands: list[Cand] = []
 
-    def add(s, e, rule, cls, secret, strength):
+    def add(s, e, rule, cls, secret, strength, exact_format=False):
         if e - s >= 4:
-            cands.append(Cand(s, e, {rule}, cls, secret, strength))
+            cands.append(Cand(s, e, {rule}, cls, secret, strength, exact_format))
 
     for cls, rx in PREFIX_RE:
         nd = NEEDLES.get(cls)
         if nd and not any(n in text for n in nd):
             continue
         for m in rx.finditer(text):
-            add(m.start(), m.end(), "prefix:" + cls, cls, True, 3)
+            add(m.start(), m.end(), "prefix:" + cls, cls, True, 3, is_exact_format_secret(cls, m.group(0)))
     for m in PEM_RE.finditer(text):
-        add(m.start(), m.end(), "pem", "ssh_private_key" if "OPENSSH" in m.group(1) else "private_key_pem", True, 3)
+        pcls = "ssh_private_key" if "OPENSSH" in m.group(1) else "private_key_pem"
+        add(m.start(), m.end(), "pem", pcls, True, 3, is_exact_format_secret(pcls, m.group(0)))
     for m in URL_CRED_RE.finditer(text):
         pw = m.group(2)
         ok = not looks_placeholder(pw) and pw.lower() not in ("pass", "password", "pwd")
