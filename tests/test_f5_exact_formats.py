@@ -585,3 +585,15 @@ def test_f5_end_to_end_with_real_onnx_model(conf):
             assert lines[0]["findings"][0]["class"] == "aws_access_key_id"
             assert k3 not in conf_text(conf)
     run(go())
+
+
+def test_pem_escaped_ws_linear_on_long_backslash_runs():
+    import time
+    from llm_secret_guard import detect
+
+    assert detect.PEM_ESCAPED_WS_RE.sub("\n", r"a\nb\\rc\\\td\\X") == "a\nb\nc\nd\\\\X"
+    crafted = "-----BEGIN PRIVATE KEY-----\n" + ("\\" * 40000) + "X\n-----END PRIVATE KEY-----"
+    t0 = time.monotonic()
+    detect.extract(crafted)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.0, f"quadratic PEM backslash scan regression: {elapsed:.3f}s"

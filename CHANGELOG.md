@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 — Unreleased (staged)
+## 0.3.2 — 2026-12-27
 
 ### Security
 - **Stop the model from overruling exact, unambiguous key formats (`KNOWN_FORMAT_FLOOR = 1.0`).**
