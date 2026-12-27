@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.1 — Unreleased (staged)
+## 0.3.1 — 2026-12-27
 
 ### Security
 - **Fail closed on large multi-message turns (`--cold-chars` default changed from `60000` to `0`).**
