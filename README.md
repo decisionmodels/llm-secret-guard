@@ -22,7 +22,7 @@ secret-guard setup        # finds your coding agents, shows what it will change,
 secret-guard status       # which agents are guarded, which are not, which cannot be
 ```
 
-**Use version 0.3.2 or newer.** 0.3.1 and 0.3.2 fix security gaps in which a secret could pass the guard unseen (see [CHANGELOG.md](CHANGELOG.md)). `pipx list` shows your version. If PyPI still gives you an older one, install the release from its tag (needs git): `pipx install --force git+https://github.com/decisionmodels/llm-secret-guard@v0.3.2`. Restart the guard after upgrading.
+**Use version 0.3.2 or newer.** 0.3.1 and 0.3.2 fix security gaps in which a secret could pass the guard unseen (see [CHANGELOG.md](CHANGELOG.md)). `pipx list` shows your version. To update, run `pipx upgrade llm-secret-guard` (or `uv tool upgrade llm-secret-guard`), then restart the guard. If you installed from a Git tag, run `pipx install --force llm-secret-guard` once to switch to the PyPI releases.
 
 `setup` downloads the model (300 MB from Hugging Face, about 25 s at 100 Mbit/s, SHA-256 verified), points each agent it finds at the guard (see [Agents](#agents)), and sets up a login service so the guard keeps running (systemd user service on Linux, LaunchAgent on macOS; elsewhere it tells you how to start it). `secret-guard setup --dry-run` only shows the plan. `secret-guard setup --undo` restores every file it changed. Restart agents that were already running.
 
